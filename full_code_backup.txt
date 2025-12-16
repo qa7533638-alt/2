@@ -1,0 +1,3161 @@
+================================================================================
+FILE: index.tsx
+================================================================================
+import React, { useState, useEffect } from 'react';
+import { createRoot } from 'react-dom/client';
+import { PlayerPanel } from './components/PlayerPanel';
+import { CraftingView } from './components/CraftingView';
+import { MarketView } from './components/MarketView';
+import { InventoryView } from './components/InventoryView';
+import { OrdersView } from './components/OrdersView';
+import { BattleView } from './components/BattleView';
+import { CompendiumView } from './components/CompendiumView';
+import { EQUIPMENT_DATABASE, MERCHANTS, ENEMIES, QUALITY_NAMES, MARKET_EVENTS, BUYER_NPCS, MATERIAL_NAMES } from './constants';
+import { MaterialType, Stats, CraftedItem, EquipmentBase, GameOrder, MarketTrend, Quality, Enemy, MarketEvent, BuyerOffer, LootResult, EquipmentSlot } from './types';
+
+// Initial Base Stats (Before attributes)
+const BASE_STATS_CONFIG: Stats = {
+  hp: 100, maxHp: 100,
+  mp: 50, maxMp: 50,
+  attack: 5, defense: 0,
+  // New Base Attributes
+  attackSpeed: 1,
+  critRate: 0,
+  critDamage: 0,
+  magicPower: 5,
+  magicResist: 0,
+  manaRegen: 1,
+  hpRegen: 0,
+  omnivamp: 0,
+  armorPen: 0,
+  abilityHaste: 0
+};
+
+const INITIAL_MATERIALS: Partial<Record<MaterialType, number>> = {
+  wood: 10, iron: 5, cloth: 5, stone: 5, herb: 5
+};
+
+const MAX_LEVEL = 60;
+
+// XP Calculation Helper
+const getNextLevelExp = (level: number) => {
+    if (level >= MAX_LEVEL) return Infinity; // Max level cap
+    let req = 100;
+    for (let i = 1; i < level; i++) {
+        let multiplier = 1.5;
+        if (i >= 30) multiplier = 1.8;
+        else if (i >= 11) multiplier = 1.6;
+        
+        req = Math.floor(req * multiplier);
+    }
+    return req;
+};
+
+const App = () => {
+  // Game State
+  const [day, setDay] = useState(1);
+  const [gold, setGold] = useState(100);
+  const [level, setLevel] = useState(1);
+  const [exp, setExp] = useState(0);
+  const [deathCount, setDeathCount] = useState(0); // Track deaths
+  const [materials, setMaterials] = useState<Partial<Record<MaterialType, number>>>(INITIAL_MATERIALS);
+  const [inventory, setInventory] = useState<CraftedItem[]>([]);
+  // Updated equipped state to support dynamic slots
+  const [equipped, setEquipped] = useState<Partial<Record<EquipmentSlot, CraftedItem>>>({});
+  const [orders, setOrders] = useState<GameOrder[]>([]);
+  const [marketPrices, setMarketPrices] = useState<MarketTrend>({});
+  
+  // Attribute System
+  const [statPoints, setStatPoints] = useState(0);
+  const [baseAttributes, setBaseAttributes] = useState({
+      strength: 5,
+      agility: 5,
+      intelligence: 5,
+      stamina: 5
+  });
+  
+  // Collection System
+  const [discoveredItems, setDiscoveredItems] = useState<string[]>([]);
+  
+  // Exploration Progress State: { zoneId: percent } (0-100)
+  const [explorationProgress, setExplorationProgress] = useState<Record<string, number>>({});
+  
+  // New Market State
+  const [currentEvent, setCurrentEvent] = useState<MarketEvent>(MARKET_EVENTS[0]);
+  const [buyerOffers, setBuyerOffers] = useState<BuyerOffer[]>([]);
+  const [merchantStocks, setMerchantStocks] = useState<Record<string, Record<string, number>>>({});
+
+  // View State
+  const [currentView, setCurrentView] = useState<'craft' | 'market' | 'inventory' | 'orders' | 'battle' | 'compendium'>('craft');
+  const [notification, setNotification] = useState<{msg: string, type: 'success'|'error'}|null>(null);
+  const [isPlayerPanelOpen, setIsPlayerPanelOpen] = useState(false);
+
+  // Computed Stats
+  const playerStats = React.useMemo(() => {
+    // 1. Start with Base Config
+    const base = { ...BASE_STATS_CONFIG };
+    
+    // 2. Calculate Level Scaling (Base Stats Growth)
+    const levelScaling = Math.max(0, level - 1);
+    
+    // Grow Base Stats based on level
+    base.maxHp = (base.maxHp || 100) + (levelScaling * 20); // +20 HP per level
+    base.maxMp = (base.maxMp || 50) + (levelScaling * 5);   // +5 MP per level
+    base.attack = (base.attack || 0) + (levelScaling * 2);  // +2 Atk per level
+    base.defense = (base.defense || 0) + Math.floor(levelScaling * 0.5); // +1 Def every 2 levels
+    base.magicPower = (base.magicPower || 0) + (levelScaling * 1); // +1 AP per level
+
+    // 3. Add Attributes impact (Stats from points)
+    // Strength -> Attack
+    base.attack += Math.floor(baseAttributes.strength * 1.5);
+    
+    // Agility -> Crit & Dodge (Changed from Defense)
+    base.critRate = (base.critRate || 0) + (baseAttributes.agility * 0.002); // 0.2% per point
+    base.dodgeRate = (base.dodgeRate || 0) + (baseAttributes.agility * 0.2); // 0.2 per point
+    
+    // Intelligence -> MP & Magic Power
+    base.maxMp += baseAttributes.intelligence * 3;
+    base.magicPower += baseAttributes.intelligence * 3; 
+    
+    // Stamina -> HP & Defense (New)
+    base.maxHp += baseAttributes.stamina * 10; // 1 Stamina = 10 HP
+    base.defense += Math.floor(baseAttributes.stamina * 0.5); // 1 Stamina = 0.5 Defense
+
+    // 4. Add Equipment Stats
+    Object.values(equipped).forEach(item => {
+      if (!item) return;
+      if (item.stats.attack) base.attack = (base.attack || 0) + item.stats.attack;
+      if (item.stats.defense) base.defense = (base.defense || 0) + item.stats.defense;
+      if (item.stats.hp) base.maxHp = (base.maxHp || 100) + item.stats.hp;
+      if (item.stats.mp) base.maxMp = (base.maxMp || 50) + item.stats.mp;
+      if (item.stats.strength) base.attack = (base.attack || 0) + Math.floor(item.stats.strength * 1.5);
+      // Agility from gear also gives Crit/Dodge now via this logic? 
+      // Note: Usually gear raw stats are added directly. 
+      // If gear gives 'agility' stat specifically, we should apply the agility scaling logic too.
+      if (item.stats.agility) {
+          base.critRate = (base.critRate || 0) + (item.stats.agility * 0.002);
+          base.dodgeRate = (base.dodgeRate || 0) + (item.stats.agility * 0.2);
+      }
+      if (item.stats.intelligence) {
+          base.maxMp = (base.maxMp || 50) + item.stats.intelligence * 3;
+          base.magicPower = (base.magicPower || 0) + item.stats.intelligence * 3;
+      }
+      if (item.stats.stamina) {
+          base.maxHp = (base.maxHp || 100) + item.stats.stamina * 10;
+          base.defense = (base.defense || 0) + Math.floor(item.stats.stamina * 0.5);
+      }
+
+      // New Stats Accumulation
+      if (item.stats.attackSpeed) base.attackSpeed = (base.attackSpeed || 1) + item.stats.attackSpeed;
+      if (item.stats.critRate) base.critRate = (base.critRate || 0) + item.stats.critRate;
+      if (item.stats.critDamage) base.critDamage = (base.critDamage || 0) + item.stats.critDamage;
+      if (item.stats.magicPower) base.magicPower = (base.magicPower || 0) + item.stats.magicPower;
+      if (item.stats.magicResist) base.magicResist = (base.magicResist || 0) + item.stats.magicResist;
+      if (item.stats.manaRegen) base.manaRegen = (base.manaRegen || 0) + item.stats.manaRegen;
+      if (item.stats.hpRegen) base.hpRegen = (base.hpRegen || 0) + item.stats.hpRegen;
+      if (item.stats.omnivamp) base.omnivamp = (base.omnivamp || 0) + item.stats.omnivamp;
+      if (item.stats.armorPen) base.armorPen = (base.armorPen || 0) + item.stats.armorPen;
+      if (item.stats.abilityHaste) base.abilityHaste = (base.abilityHaste || 0) + item.stats.abilityHaste;
+      if (item.stats.dodgeRate) base.dodgeRate = (base.dodgeRate || 0) + item.stats.dodgeRate;
+    });
+
+    // 5. Sync Current Values to Max (Assume fully rested in town)
+    base.hp = base.maxHp;
+    base.mp = base.maxMp;
+
+    // Stats Object for passing down
+    const finalStats: Stats = {
+        ...base,
+        strength: baseAttributes.strength,
+        agility: baseAttributes.agility,
+        intelligence: baseAttributes.intelligence,
+        stamina: baseAttributes.stamina,
+        // Ensure strictly numbers
+        hp: base.hp || 100,
+        mp: base.mp || 50
+    };
+    
+    return finalStats;
+  }, [level, equipped, baseAttributes]);
+
+  // Helpers
+  const showNotify = (msg: string, type: 'success'|'error' = 'success') => {
+    setNotification({ msg, type });
+    setTimeout(() => setNotification(null), 3000);
+  };
+
+  const addExp = (amount: number) => {
+    if (level >= MAX_LEVEL) return;
+
+    let newExp = exp + amount;
+    let newLevel = level;
+    let nextLevelExp = getNextLevelExp(newLevel);
+    let levelsGained = 0;
+    
+    // Check for level up(s)
+    while (newExp >= nextLevelExp && newLevel < MAX_LEVEL) {
+      newExp -= nextLevelExp;
+      newLevel++;
+      levelsGained++;
+      nextLevelExp = getNextLevelExp(newLevel);
+    }
+
+    if (levelsGained > 0) {
+        showNotify(`升级了！你现在是 ${newLevel} 级！获得 ${levelsGained * 5} 属性点。`);
+        setStatPoints(prev => prev + (levelsGained * 5));
+    }
+
+    if (newLevel === MAX_LEVEL) newExp = 0; // Cap exp at max level
+    
+    setExp(newExp);
+    setLevel(newLevel);
+  };
+
+  const handleAllocatePoint = (stat: 'strength' | 'agility' | 'intelligence' | 'stamina') => {
+      if (statPoints <= 0) return;
+      setBaseAttributes(prev => ({
+          ...prev,
+          [stat]: prev[stat] + 1
+      }));
+      setStatPoints(prev => prev - 1);
+  };
+
+  const updateExploration = (zoneId: string, amount: number) => {
+      setExplorationProgress(prev => {
+          const current = prev[zoneId] || 0;
+          const newVal = Math.min(100, current + amount);
+          return { ...prev, [zoneId]: newVal };
+      });
+  };
+
+  // Logic to generate daily market state
+  const generateDailyMarket = (currentDay: number) => {
+      // 1. Pick a random Event
+      let event = MARKET_EVENTS[0];
+      if (Math.random() > 0.7) {
+          const specialEvents = MARKET_EVENTS.slice(1);
+          event = specialEvents[Math.floor(Math.random() * specialEvents.length)];
+      }
+      setCurrentEvent(event);
+
+      // 2. Generate Material Prices & STOCKS based on Event
+      const newPrices: MarketTrend = {};
+      const newStocks: Record<string, Record<string, number>> = {};
+
+      Object.values(MERCHANTS).forEach(m => {
+          newStocks[m.id] = {};
+          
+          m.materials.forEach(mat => {
+              // Prices
+              const range = m.basePrices[mat];
+              const randomFactor = 0.9 + Math.random() * 0.2;
+              const eventFactor = event.priceModifiers[mat] || 1.0;
+              let price = Math.floor((range.min + Math.random() * (range.max - range.min)) * randomFactor * eventFactor);
+              price = Math.max(1, price);
+              newPrices[mat] = price;
+
+              // Stocks
+              const stockRange = m.defaultStock?.[mat] || { min: 10, max: 20 };
+              const scarcityFactor = eventFactor > 1.2 ? 0.5 : 1.0;
+              let stock = Math.floor((stockRange.min + Math.random() * (stockRange.max - stockRange.min)) * scarcityFactor);
+              newStocks[m.id][mat] = Math.max(0, stock);
+          });
+      });
+      setMarketPrices(newPrices);
+      setMerchantStocks(newStocks);
+
+      // 3. Generate Buyer Offers
+      const newOffers: BuyerOffer[] = [];
+      const buyerKeys = Object.keys(BUYER_NPCS);
+      const numOffers = 1 + Math.floor(Math.random() * 3); // 1 to 3 buyers per day
+
+      for (let i = 0; i < numOffers; i++) {
+          const buyerKey = buyerKeys[Math.floor(Math.random() * buyerKeys.length)];
+          const buyer = BUYER_NPCS[buyerKey];
+          const wantedType = buyer.preferredTypes[Math.floor(Math.random() * buyer.preferredTypes.length)];
+          
+          let specificId: string | undefined = undefined;
+          let desc = `我们需要一些${wantedType === 'weapon' ? '武器' : wantedType === 'armor' ? '防具' : wantedType === 'accessory' ? '饰品' : '药剂'}。`;
+          
+          if (Math.random() > 0.7) {
+              const possibleItems = Object.values(EQUIPMENT_DATABASE).filter(e => e.type === wantedType);
+              if (possibleItems.length > 0) {
+                  const target = possibleItems[Math.floor(Math.random() * possibleItems.length)];
+                  specificId = target.id;
+                  desc = `我正在寻找${target.name}，你有货吗？`;
+              }
+          }
+
+          newOffers.push({
+              id: Math.random().toString(36).substr(2, 9),
+              buyerId: buyer.id,
+              wantedType: wantedType,
+              wantedSpecificId: specificId,
+              // Price Multiplier: 1.2 to 1.8x material cost
+              priceMultiplier: 1.2 + Math.random() * 0.6,
+              quantityNeeded: 1 + Math.floor(Math.random() * 3), // 1 to 3 items
+              currentQuantity: 0,
+              description: desc
+          });
+      }
+      setBuyerOffers(newOffers);
+  };
+
+  // Actions
+  const handleCraft = (blueprint: EquipmentBase) => {
+    const newMats = { ...materials };
+    for (const [mat, cost] of Object.entries(blueprint.requires)) {
+        newMats[mat as MaterialType] = (newMats[mat as MaterialType] || 0) - (cost || 0);
+    }
+    
+    const roll = Math.random();
+    let quality: Quality = 'white';
+    let statMult = 1;
+    
+    if (roll > 0.98) { quality = 'orange'; statMult = 2.0; }
+    else if (roll > 0.90) { quality = 'purple'; statMult = 1.5; }
+    else if (roll > 0.75) { quality = 'blue'; statMult = 1.3; }
+    else if (roll > 0.50) { quality = 'green'; statMult = 1.1; }
+
+    let costAtCraft = 0;
+    Object.entries(blueprint.requires).forEach(([m, amt]) => {
+        costAtCraft += (marketPrices[m as MaterialType] || 1) * (amt as number);
+    });
+
+    const newItem: CraftedItem = {
+      ...blueprint,
+      uniqueId: Math.random().toString(36).substr(2, 9),
+      quality,
+      createdAt: Date.now(),
+      materialCost: costAtCraft, 
+      stats: {
+        ...blueprint.stats,
+        attack: blueprint.stats.attack ? Math.floor(blueprint.stats.attack * statMult) : undefined,
+        defense: blueprint.stats.defense ? Math.floor(blueprint.stats.defense * statMult) : undefined,
+        magicPower: blueprint.stats.magicPower ? Math.floor(blueprint.stats.magicPower * statMult) : undefined,
+      }
+    };
+
+    setMaterials(newMats);
+    setInventory([...inventory, newItem]);
+    addExp(blueprint.baseExp);
+    
+    if (!discoveredItems.includes(blueprint.id)) {
+        setDiscoveredItems(prev => [...prev, blueprint.id]);
+    }
+    
+    showNotify(blueprint.type === 'consumable' ? `炼制了${blueprint.name}！` : `打造了${QUALITY_NAMES[quality]}的${blueprint.name}！`);
+  };
+
+  const handleBuy = (merchantId: string, itemKey: string, price: number, isEquipment = false) => {
+    if (isEquipment) {
+        // Buying an Item
+        setGold(g => g - price);
+        const blueprint = EQUIPMENT_DATABASE[itemKey];
+        if (blueprint) {
+            const newItem: CraftedItem = {
+                ...blueprint,
+                uniqueId: Math.random().toString(36).substr(2, 9),
+                quality: 'white', // Purchased items are standard quality
+                createdAt: Date.now(),
+                materialCost: price // Use price as cost basis
+            };
+            setInventory(prev => [...prev, newItem]);
+            if (!discoveredItems.includes(blueprint.id)) {
+                setDiscoveredItems(prev => [...prev, blueprint.id]);
+            }
+            showNotify(`购买了 ${blueprint.name}`);
+        }
+    } else {
+        // Buying a Material
+        const material = itemKey as MaterialType;
+        const currentStock = merchantStocks[merchantId]?.[material] || 0;
+        if (currentStock <= 0) {
+            showNotify('该商品缺货了', 'error');
+            return;
+        }
+
+        setGold(g => g - price);
+        setMaterials(m => ({ ...m, [material]: (m[material] || 0) + 1 }));
+        setMerchantStocks(prev => ({
+            ...prev,
+            [merchantId]: {
+                ...prev[merchantId],
+                [material]: prev[merchantId][material] - 1
+            }
+        }));
+    }
+  };
+
+  const handleSellToNpc = (offerId: string, itemUniqueId: string, price: number) => {
+      setBuyerOffers(prev => prev.map(offer => {
+          if (offer.id === offerId) {
+              const newQty = offer.currentQuantity + 1;
+              return { ...offer, currentQuantity: newQty };
+          }
+          return offer;
+      }).filter(o => o.currentQuantity < o.quantityNeeded)); 
+
+      setInventory(prev => prev.filter(i => i.uniqueId !== itemUniqueId));
+      setGold(g => g + price);
+      showNotify(`向收购商出售了装备，获得 ${price} 金币！`);
+  };
+
+  const handleEquip = (item: CraftedItem) => {
+    if (!item.slot) {
+        console.error("Item has no slot:", item);
+        return;
+    }
+
+    setEquipped(prev => ({
+      ...prev,
+      [item.slot]: item
+    }));
+    
+    let newInv = inventory.filter(i => i.uniqueId !== item.uniqueId);
+    
+    const currentlyEquipped = equipped[item.slot];
+    if (currentlyEquipped) {
+        newInv.push(currentlyEquipped);
+    }
+    
+    setInventory(newInv);
+    showNotify(`装备了 ${item.name}`);
+  };
+
+  const handleSell = (item: CraftedItem) => {
+    const price = Math.floor(item.basePrice * 0.5); 
+    setGold(g => g + price);
+    setInventory(inv => inv.filter(i => i.uniqueId !== item.uniqueId));
+    showNotify(`出售 ${item.name} 获得了 ${price}金币`);
+  };
+  
+  const handleConsumeItem = (item: CraftedItem) => {
+    setInventory(prev => prev.filter(i => i.uniqueId !== item.uniqueId));
+  };
+
+  const handleFulfillOrder = (orderId: string, itemId: string) => {
+    const order = orders.find(o => o.id === orderId);
+    const item = inventory.find(i => i.uniqueId === itemId);
+    
+    if (order && item) {
+        setGold(g => g + order.price);
+        addExp(order.exp);
+        setInventory(inv => inv.filter(i => i.uniqueId !== itemId));
+        setOrders(ords => ords.filter(o => o.id !== orderId));
+        showNotify(`订单完成！赚取了 ${order.price}金币`);
+    }
+  };
+
+  const handleVictory = (loot: LootResult) => {
+    setGold(g => g + loot.gold);
+    addExp(loot.exp);
+    
+    const newMats = { ...materials };
+    let lootMsg = "";
+    Object.entries(loot.materials).forEach(([mat, qty]) => {
+        newMats[mat as MaterialType] = (newMats[mat as MaterialType] || 0) + (qty as number);
+        lootMsg += ` ${MATERIAL_NAMES[mat]} x${qty}`;
+    });
+    setMaterials(newMats);
+
+    // Add dropped items to inventory
+    if (loot.items && loot.items.length > 0) {
+        setInventory(prev => [...prev, ...loot.items]);
+        
+        // Auto discover
+        const newDiscovered = [...discoveredItems];
+        let discChanged = false;
+        loot.items.forEach(i => {
+            if (!newDiscovered.includes(i.id)) {
+                newDiscovered.push(i.id);
+                discChanged = true;
+            }
+        });
+        if (discChanged) setDiscoveredItems(newDiscovered);
+    }
+
+    showNotify(`胜利！获得 ${loot.gold}金币${lootMsg ? ',' + lootMsg : ''}${loot.items && loot.items.length > 0 ? ` 和 ${loot.items.length} 件装备` : ''}`);
+  };
+
+  const handleDefeat = () => {
+    const newDeathCount = deathCount + 1;
+    setDeathCount(newDeathCount);
+
+    const neededExp = getNextLevelExp(level);
+    const baseExp = neededExp === Infinity ? 0 : neededExp;
+
+    const penalty = Math.floor(newDeathCount * 0.10 * baseExp);
+    const newExp = Math.max(0, exp - penalty);
+
+    setExp(newExp);
+    showNotify(`战斗失败！(第${newDeathCount}次死亡) 损失了 ${penalty} 经验值，所有增益已清除。`, 'error');
+  };
+
+  const handleRest = () => {
+    setDay(d => d + 1);
+    showNotify("新的一天开始了，市场库存已刷新。");
+  };
+
+  useEffect(() => {
+      const newDiscovered = new Set(discoveredItems);
+      let changed = false;
+      inventory.forEach(i => {
+          if (!newDiscovered.has(i.id)) {
+              newDiscovered.add(i.id);
+              changed = true;
+          }
+      });
+      Object.values(equipped).forEach(i => {
+          if (i && !newDiscovered.has(i.id)) {
+              newDiscovered.add(i.id);
+              changed = true;
+          }
+      });
+      if (changed) {
+          setDiscoveredItems(Array.from(newDiscovered));
+      }
+  }, [inventory, equipped]);
+
+  useEffect(() => {
+    generateDailyMarket(day);
+
+    const newOrders: GameOrder[] = [];
+    const numOrders = 1 + Math.floor(Math.random() * 2);
+    const itemKeys = Object.keys(EQUIPMENT_DATABASE);
+    
+    for (let i = 0; i < numOrders; i++) {
+        const itemKey = itemKeys[Math.floor(Math.random() * itemKeys.length)];
+        const item = EQUIPMENT_DATABASE[itemKey];
+        if (item.type === 'consumable') continue;
+
+        const qualities: Quality[] = ['white', 'green'];
+        if (level > 5) qualities.push('blue');
+        const reqQuality = qualities[Math.floor(Math.random() * qualities.length)];
+        
+        newOrders.push({
+            id: Math.random().toString(),
+            npc: { name: '村民', avatar: '🧔', type: '居民' },
+            equipmentId: item.id,
+            requiredQuality: reqQuality,
+            price: Math.floor(item.basePrice * (reqQuality === 'white' ? 1.5 : reqQuality === 'green' ? 2.5 : 4)),
+            exp: Math.floor(item.baseExp * 1.5),
+            message: `我需要一个${QUALITY_NAMES[reqQuality]}或更好品质的${item.name}。`,
+            expiresAt: day + 1
+        });
+    }
+    setOrders(newOrders);
+
+  }, [day]);
+
+  return (
+    <div className="flex h-screen w-full bg-gray-900 text-gray-100 font-sans overflow-hidden relative">
+      
+      {/* Drawer Wrapper for PlayerPanel */}
+      <div 
+        className={`fixed inset-y-0 left-0 z-50 transform transition-transform duration-300 ease-out ${isPlayerPanelOpen ? 'translate-x-0' : '-translate-x-full'}`}
+      >
+          <PlayerPanel 
+            level={level} 
+            exp={exp} 
+            expToNext={getNextLevelExp(level)} 
+            gold={gold} 
+            day={day} 
+            stats={playerStats} 
+            materials={materials}
+            statPoints={statPoints}
+            onAllocatePoint={handleAllocatePoint}
+            onClose={() => setIsPlayerPanelOpen(false)}
+          />
+      </div>
+
+      {/* Backdrop */}
+      {isPlayerPanelOpen && (
+          <div 
+            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-sm transition-opacity"
+            onClick={() => setIsPlayerPanelOpen(false)}
+          />
+      )}
+      
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Navigation */}
+        <div className="h-16 border-b border-gray-700 flex items-center px-4 md:px-6 justify-between bg-gray-800 shrink-0">
+            <div className="flex items-center gap-2 md:gap-4 overflow-x-auto no-scrollbar">
+                {/* Avatar / Player Toggle Button */}
+                <button
+                    onClick={() => setIsPlayerPanelOpen(true)}
+                    className="flex items-center gap-3 bg-gray-700/50 hover:bg-gray-700 hover:shadow-lg pl-1 pr-4 py-1 rounded-full border border-gray-600 transition-all group mr-2 shrink-0"
+                >
+                    <div className="w-10 h-10 rounded-full bg-gray-800 flex items-center justify-center text-xl border-2 border-gray-600 group-hover:border-yellow-500 transition-colors">
+                        🧙‍♂️
+                    </div>
+                    <div className="flex flex-col items-start leading-none">
+                        <span className="text-sm font-bold text-gray-200 group-hover:text-white">Lv.{level} 铁匠</span>
+                        <span className="text-[10px] text-yellow-500 font-mono">🪙 {gold}</span>
+                    </div>
+                </button>
+
+                <div className="flex gap-2">
+                    {[
+                        { id: 'craft', icon: '🔨', label: '铁匠铺' },
+                        { id: 'inventory', icon: '🎒', label: '背包' },
+                        { id: 'market', icon: '⚖️', label: '市场' },
+                        { id: 'orders', icon: '📜', label: '订单' },
+                        { id: 'battle', icon: '⚔️', label: '冒险' },
+                        { id: 'compendium', icon: '📖', label: '图鉴' },
+                    ].map(tab => (
+                        <button
+                            key={tab.id}
+                            onClick={() => setCurrentView(tab.id as any)}
+                            className={`px-3 py-2 rounded-lg flex items-center gap-2 transition-all whitespace-nowrap text-sm ${
+                                currentView === tab.id 
+                                ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30 font-medium' 
+                                : 'hover:bg-gray-700 text-gray-400'
+                            }`}
+                        >
+                            <span>{tab.icon}</span>
+                            <span className="hidden lg:inline">{tab.label}</span>
+                        </button>
+                    ))}
+                </div>
+            </div>
+
+            <button 
+                onClick={handleRest}
+                className="bg-gray-700 hover:bg-gray-600 px-3 py-2 rounded-lg border border-gray-600 flex items-center gap-2 text-yellow-400 font-bold transition-all hover:shadow-lg active:translate-y-0.5 shrink-0 ml-2 text-sm"
+            >
+                <span>🌙</span> <span className="hidden md:inline">休息</span>
+            </button>
+        </div>
+
+        {/* Main Content Area */}
+        <div className="flex-1 overflow-hidden relative bg-gray-900">
+            {currentView === 'craft' && (
+                <CraftingView materials={materials} onCraft={handleCraft} gold={gold} />
+            )}
+            {currentView === 'inventory' && (
+                <InventoryView inventory={inventory} equipped={equipped} onEquip={handleEquip} onSell={handleSell} />
+            )}
+            {currentView === 'market' && (
+                <MarketView 
+                    gold={gold} 
+                    marketPrices={marketPrices} 
+                    currentEvent={currentEvent}
+                    buyerOffers={buyerOffers}
+                    inventory={inventory}
+                    merchantStocks={merchantStocks}
+                    onBuy={handleBuy}
+                    onSellToNpc={handleSellToNpc}
+                />
+            )}
+            {currentView === 'orders' && (
+                <OrdersView orders={orders} inventory={inventory} onFulfill={handleFulfillOrder} />
+            )}
+            {currentView === 'battle' && (
+                <BattleView 
+                    stats={playerStats} 
+                    playerLevel={level} 
+                    inventory={inventory}
+                    equipped={equipped}
+                    onVictory={handleVictory} 
+                    onDefeat={handleDefeat} 
+                    onConsumeItem={handleConsumeItem}
+                    explorationProgress={explorationProgress}
+                    onExploreUpdate={updateExploration}
+                />
+            )}
+            {currentView === 'compendium' && (
+                <CompendiumView discoveredItems={discoveredItems} />
+            )}
+        </div>
+      </div>
+
+      {/* Notifications */}
+      {notification && (
+        <div className={`fixed bottom-6 right-6 px-6 py-3 rounded-xl shadow-2xl flex items-center gap-3 animate-float-up z-[60] backdrop-blur-md border ${
+            notification.type === 'success' ? 'bg-green-900/90 border-green-500/50 text-white' : 'bg-red-900/90 border-red-500/50 text-white'
+        }`}>
+            <span className="text-xl">{notification.type === 'success' ? '✨' : '⚠️'}</span>
+            <span className="font-bold tracking-wide">{notification.msg}</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const container = document.getElementById('root');
+const root = createRoot(container!);
+root.render(<App />);
+
+================================================================================
+FILE: metadata.json
+================================================================================
+{
+  "name": "传奇铁匠",
+  "description": "一款模拟角色扮演游戏，你可以打造传奇武器，经营生意，并与怪物战斗。"
+}
+
+================================================================================
+FILE: index.html
+================================================================================
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>传奇铁匠</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+      @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap');
+      body {
+        font-family: 'Noto Sans SC', 'Inter', sans-serif;
+        background-color: #1a202c;
+      }
+      /* Custom Animations */
+      @keyframes shake {
+          0%, 100% { transform: translateX(0); }
+          25% { transform: translateX(-5px); }
+          75% { transform: translateX(5px); }
+      }
+      @keyframes float-up {
+          0% { transform: translateY(0); opacity: 1; }
+          100% { transform: translateY(-30px); opacity: 0; }
+      }
+      .animate-shake {
+          animation: shake 0.3s ease-in-out;
+      }
+      .animate-float-up {
+          animation: float-up 1s ease-out forwards;
+      }
+    </style>
+  <script type="importmap">
+{
+  "imports": {
+    "react/": "https://esm.sh/react@^19.2.3/",
+    "react": "https://esm.sh/react@^19.2.3",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.3/"
+  }
+}
+</script>
+</head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+
+================================================================================
+FILE: types.ts
+================================================================================
+export type Quality = 'white' | 'green' | 'blue' | 'purple' | 'orange';
+
+export type EquipmentType = 'weapon' | 'armor' | 'accessory' | 'consumable';
+
+export type EquipmentSlot = 'mainHand' | 'offHand' | 'head' | 'chest' | 'legs' | 'feet' | 'hands' | 'necklace' | 'earring' | 'ring' | 'belt';
+
+export type MaterialType = 'iron' | 'stone' | 'wood' | 'cloth' | 'leather' | 'crystal' | 'mithril' | 'dragonScale' | 'dragonFang' | 'celestialCrystal' | 'holyGem' | 'silver' | 'voidCrystal' | 'herb';
+
+export type ElementType = 'metal' | 'wood' | 'water' | 'fire' | 'earth' | 'wind' | 'electric' | 'light' | 'dark' | 'none';
+
+export interface Stats {
+  hp?: number;
+  maxHp?: number;
+  mp?: number;
+  maxMp?: number;
+  attack?: number;
+  defense?: number;
+  strength?: number;
+  stamina?: number;
+  agility?: number;
+  intelligence?: number;
+  
+  // New Attributes
+  attackSpeed?: number;      // Initial: 1
+  critRate?: number;         // Initial: 0 (0-1)
+  critDamage?: number;       // Initial: 0 (Add to base 200%)
+  magicPower?: number;       // Initial: 5 (Int * 3)
+  magicResist?: number;      // Initial: 0
+  manaRegen?: number;        // Initial: 1/s
+  hpRegen?: number;          // Initial: 0/s
+  omnivamp?: number;         // Initial: 0 (0-1)
+  armorPen?: number;         // Initial: 0
+  abilityHaste?: number;     // Initial: 0
+  
+  defenseRating?: number;    // Legacy, kept for compatibility if needed
+  dodgeRate?: number;
+}
+
+export interface EquipmentBase {
+  id: string; // blueprint id
+  name: string;
+  type: EquipmentType; // For crafting categorization
+  slot: EquipmentSlot; // For equipping logic
+  quality: Quality;
+  element?: ElementType; // New Element field
+  icon: string;
+  description: string;
+  basePrice: number;
+  baseExp: number;
+  requires: Partial<Record<MaterialType, number>>;
+  stats: Stats;
+}
+
+export interface CraftedItem extends EquipmentBase {
+  uniqueId: string; // instance id
+  createdAt: number;
+  materialCost: number;
+}
+
+export interface MaterialMerchant {
+  id: string;
+  name: string;
+  avatar: string;
+  description: string;
+  materials: MaterialType[];
+  basePrices: Record<string, { min: number; max: number }>;
+  defaultStock: Record<string, { min: number; max: number }>; // Daily stock limits
+  // Merchants can now sell equipment (Basic items)
+  equipment?: string[]; 
+}
+
+export interface GameOrder {
+  id: string;
+  npc: {
+    name: string;
+    avatar: string;
+    type: string;
+  };
+  equipmentId: string; // Refers to blueprint ID
+  requiredQuality: Quality;
+  price: number;
+  exp: number;
+  message: string;
+  expiresAt: number;
+}
+
+export interface Drop {
+  material: MaterialType;
+  chance: number; // 0-1
+  min: number;
+  max: number;
+}
+
+export interface EquipmentDrop {
+    equipmentId: string;
+    chance: number; // 0-1 (e.g., 0.05 for 5%)
+}
+
+export interface EnemySkill {
+    name: string;
+    damageMultiplier: number;
+    description: string;
+    triggerChance: number; // 0.1 - 1.0
+}
+
+export interface Enemy {
+  id: string;
+  name: string;
+  level: number;
+  hp: number;
+  maxHp: number;
+  attack: number;
+  defense: number;
+  magicResist?: number; // Added magic resist for enemies
+  element?: ElementType; // New Element field
+  expReward: number;
+  goldReward: number;
+  description: string;
+  drops: Drop[];
+  equipmentDrops?: EquipmentDrop[]; // New: Bosses can drop full items
+  isBoss?: boolean;
+  skills?: EnemySkill[];
+}
+
+export interface Zone {
+  id: string;
+  name: string;
+  minLevel: number;
+  description: string;
+  icon: string;
+  enemyIds: string[]; // IDs of enemies found here
+  bossId?: string; // ID of the zone boss
+  dropRateMultiplier: number; // Higher zones might have better drop rates
+}
+
+export interface MarketTrend {
+    [key: string]: number;
+}
+
+export interface MarketEvent {
+    id: string;
+    title: string;
+    description: string;
+    priceModifiers: Partial<Record<MaterialType, number>>;
+}
+
+export interface BuyerNpc {
+    id: string;
+    name: string;
+    avatar: string;
+    description: string;
+    preferredTypes: EquipmentType[]; 
+}
+
+export interface BuyerOffer {
+    id: string;
+    buyerId: string;
+    wantedType: EquipmentType | 'any'; 
+    wantedSpecificId?: string;
+    priceMultiplier: number;
+    quantityNeeded: number;
+    currentQuantity: number;
+    description: string;
+}
+
+export interface LootResult {
+    gold: number;
+    exp: number;
+    materials: Partial<Record<MaterialType, number>>;
+    items: CraftedItem[]; // New: Loot can include items
+}
+
+================================================================================
+FILE: constants.ts
+================================================================================
+import { EquipmentBase, MaterialMerchant, Enemy, Quality, MarketEvent, BuyerNpc, Zone, EquipmentSlot, ElementType } from './types';
+
+export const MATERIAL_NAMES: Record<string, string> = {
+  iron: '铁矿石',
+  stone: '石头',
+  wood: '木材',
+  cloth: '布料',
+  leather: '皮革',
+  crystal: '水晶',
+  mithril: '秘银',
+  dragonScale: '龙鳞',
+  dragonFang: '龙牙',
+  celestialCrystal: '天界水晶',
+  holyGem: '神圣宝石',
+  silver: '白银',
+  voidCrystal: '虚空水晶',
+  herb: '药草'
+};
+
+export const MATERIAL_ICONS: Record<string, string> = {
+  iron: '⛏️',
+  stone: '🪨',
+  wood: '🪵',
+  cloth: '🧵',
+  leather: '🧶',
+  crystal: '💎',
+  mithril: '✨',
+  dragonScale: '🐉',
+  dragonFang: '🦷',
+  celestialCrystal: '🌌',
+  holyGem: '🌟',
+  silver: '🪙',
+  voidCrystal: '🔮',
+  herb: '🌿'
+};
+
+// --- ELEMENT SYSTEM ---
+export const ELEMENT_NAMES: Record<ElementType, string> = {
+    metal: '金',
+    wood: '木',
+    water: '水',
+    fire: '火',
+    earth: '土',
+    wind: '风',
+    electric: '电',
+    light: '光',
+    dark: '暗',
+    none: '无'
+};
+
+export const ELEMENT_ICONS: Record<ElementType, string> = {
+    metal: '🔩',
+    wood: '🌿',
+    water: '💧',
+    fire: '🔥',
+    earth: '🪨',
+    wind: '💨',
+    electric: '⚡',
+    light: '✨',
+    dark: '🌑',
+    none: '⚪'
+};
+
+export const ELEMENT_COLORS: Record<ElementType, string> = {
+    metal: 'text-gray-200 bg-gray-600',
+    wood: 'text-green-300 bg-green-800',
+    water: 'text-blue-300 bg-blue-800',
+    fire: 'text-red-300 bg-red-800',
+    earth: 'text-yellow-600 bg-yellow-900',
+    wind: 'text-teal-200 bg-teal-800',
+    electric: 'text-yellow-300 bg-purple-800',
+    light: 'text-yellow-100 bg-yellow-600',
+    dark: 'text-purple-300 bg-black',
+    none: 'text-gray-400 bg-gray-800'
+};
+
+export const getElementMultiplier = (atk: ElementType, def: ElementType): number => {
+    if (!atk || !def || atk === 'none' || def === 'none') return 1.0;
+    if (atk === 'metal' && def === 'wood') return 1.2;
+    if (atk === 'wood' && def === 'earth') return 1.2;
+    if (atk === 'earth' && def === 'water') return 1.2;
+    if (atk === 'water' && def === 'fire') return 1.2;
+    if (atk === 'fire' && def === 'metal') return 1.2;
+    if (atk === 'light' && def === 'dark') return 1.2;
+    if (atk === 'dark' && def === 'light') return 1.2;
+    return 1.0;
+};
+
+export const QUALITY_COLORS: Record<Quality, string> = {
+  white: 'text-gray-200',
+  green: 'text-green-400',
+  blue: 'text-blue-400',
+  purple: 'text-purple-400',
+  orange: 'text-orange-400'
+};
+
+export const QUALITY_BG_COLORS: Record<Quality, string> = {
+    white: 'bg-gray-500/20 border-gray-500/50',
+    green: 'bg-green-500/20 border-green-500/50',
+    blue: 'bg-blue-500/20 border-blue-500/50',
+    purple: 'bg-purple-500/20 border-purple-500/50',
+    orange: 'bg-orange-500/20 border-orange-500/50'
+};
+
+export const QUALITY_NAMES: Record<Quality, string> = {
+  white: '普通',
+  green: '优秀',
+  blue: '精良',
+  purple: '史诗',
+  orange: '传说'
+};
+
+export const STAT_TRANSLATIONS: Record<string, string> = {
+  hp: '生命',
+  maxHp: '最大生命',
+  mp: '法力',
+  maxMp: '最大法力',
+  attack: '攻击力',
+  defense: '护甲',
+  strength: '力量',
+  stamina: '耐力',
+  agility: '敏捷',
+  intelligence: '智力',
+  
+  attackSpeed: '攻速',
+  critRate: '暴击率',
+  critDamage: '暴击伤害',
+  magicPower: '法强',
+  magicResist: '魔抗',
+  manaRegen: '回蓝',
+  hpRegen: '生命回复',
+  omnivamp: '吸血',
+  armorPen: '穿甲', 
+  abilityHaste: '急速',
+  dodgeRate: '闪避',
+};
+
+export const SLOT_NAMES: Record<EquipmentSlot, string> = {
+    mainHand: '主手',
+    offHand: '副手',
+    head: '头部',
+    chest: '身体',
+    legs: '腿部',
+    feet: '脚部',
+    hands: '手部',
+    necklace: '项链',
+    earring: '耳环',
+    ring: '戒指',
+    belt: '腰带'
+};
+
+// --- EXTENDED EQUIPMENT DATABASE ---
+export const EQUIPMENT_DATABASE: Record<string, EquipmentBase> = {
+  // === 基础装备 (Basic/Components) - Can be bought or crafted ===
+  longSword: { id: 'longSword', name: '长剑', type: 'weapon', slot: 'mainHand', quality: 'white', element: 'metal', icon: '🗡️', description: '士兵的标准武器。', basePrice: 350, baseExp: 20, requires: { iron: 3 }, stats: { attack: 10 } },
+  dagger: { id: 'dagger', name: '短剑', type: 'weapon', slot: 'mainHand', quality: 'white', element: 'wind', icon: '🔪', description: '轻便，攻击速度快。', basePrice: 300, baseExp: 20, requires: { iron: 2 }, stats: { attackSpeed: 0.15 } },
+  brawlersGlove: { id: 'brawlersGlove', name: '格斗手套', type: 'accessory', slot: 'hands', quality: 'white', element: 'earth', icon: '🥊', description: '增加暴击几率。', basePrice: 400, baseExp: 25, requires: { leather: 3 }, stats: { critRate: 0.08 } },
+  sapphireCrystal: { id: 'sapphireCrystal', name: '蓝水晶', type: 'accessory', slot: 'necklace', quality: 'white', element: 'water', icon: '💧', description: '蕴含法力。', basePrice: 350, baseExp: 20, requires: { crystal: 1 }, stats: { mp: 250 } },
+  rubyCrystal: { id: 'rubyCrystal', name: '红水晶', type: 'accessory', slot: 'necklace', quality: 'white', element: 'fire', icon: '❤️', description: '蕴含生命力。', basePrice: 400, baseExp: 20, requires: { crystal: 1 }, stats: { hp: 150 } },
+  clothArmor: { id: 'clothArmor', name: '布甲', type: 'armor', slot: 'chest', quality: 'white', element: 'none', icon: '👕', description: '轻便的防护。', basePrice: 300, baseExp: 15, requires: { cloth: 3 }, stats: { defense: 15 } },
+  nullMagicMantle: { id: 'nullMagicMantle', name: '抗魔斗篷', type: 'armor', slot: 'chest', quality: 'white', element: 'light', icon: '🧥', description: '抵抗魔法伤害。', basePrice: 450, baseExp: 25, requires: { cloth: 2, silver: 1 }, stats: { magicResist: 25 } },
+  ampTome: { id: 'ampTome', name: '增幅典籍', type: 'weapon', slot: 'mainHand', quality: 'white', element: 'electric', icon: '📖', description: '法师入门读物。', basePrice: 435, baseExp: 25, requires: { wood: 2, leather: 1 }, stats: { magicPower: 20 } },
+  
+  // === 进阶基础 (Advanced Components) ===
+  bfSword: { id: 'bfSword', name: '暴风之剑', type: 'weapon', slot: 'mainHand', quality: 'green', element: 'wind', icon: '⚔️', description: '攻击力大幅提升。', basePrice: 1300, baseExp: 100, requires: { iron: 5, mithril: 1 }, stats: { attack: 45 } },
+  needlesslyLargeRod: { id: 'needlesslyLargeRod', name: '无用大棒', type: 'weapon', slot: 'mainHand', quality: 'green', element: 'electric', icon: '🥢', description: '实际上非常有用。', basePrice: 1250, baseExp: 100, requires: { wood: 5, celestialCrystal: 1 }, stats: { magicPower: 60 } },
+  chainVest: { id: 'chainVest', name: '锁子甲', type: 'armor', slot: 'chest', quality: 'green', element: 'metal', icon: '⛓️', description: '优秀的物理防护。', basePrice: 800, baseExp: 60, requires: { iron: 6 }, stats: { defense: 40 } },
+  negatronCloak: { id: 'negatronCloak', name: '负极斗篷', type: 'armor', slot: 'chest', quality: 'green', element: 'dark', icon: '🧛', description: '优秀的魔法防护。', basePrice: 900, baseExp: 70, requires: { cloth: 4, silver: 2 }, stats: { magicResist: 50 } },
+  giantsBelt: { id: 'giantsBelt', name: '巨人腰带', type: 'accessory', slot: 'belt', quality: 'green', element: 'earth', icon: '🥋', description: '大幅增加生命值。', basePrice: 900, baseExp: 70, requires: { leather: 5, crystal: 2 }, stats: { hp: 350 } },
+
+  // === 鞋子 (Boots) ===
+  bootsOfSpeed: { id: 'bootsOfSpeed', name: '速度之鞋', type: 'armor', slot: 'feet', quality: 'white', element: 'wind', icon: '👢', description: '略微增加移动速度 (闪避)。', basePrice: 300, baseExp: 15, requires: { leather: 2 }, stats: { dodgeRate: 2 } },
+  berserkersGreaves: { id: 'berserkersGreaves', name: '狂战士胫甲', type: 'armor', slot: 'feet', quality: 'blue', element: 'fire', icon: '👢', description: '为攻速而生。', basePrice: 1100, baseExp: 80, requires: { leather: 3, iron: 1 }, stats: { dodgeRate: 5, attackSpeed: 0.35 } },
+  sorcerersShoes: { id: 'sorcerersShoes', name: '法师之靴', type: 'armor', slot: 'feet', quality: 'blue', element: 'electric', icon: '🥾', description: '增强法术穿透 (法强模拟)。', basePrice: 1100, baseExp: 80, requires: { leather: 2, cloth: 2 }, stats: { dodgeRate: 5, magicPower: 18 } }, // Using magicPower to sim pen
+  platedSteelcaps: { id: 'platedSteelcaps', name: '铁板靴', type: 'armor', slot: 'feet', quality: 'blue', element: 'metal', icon: '🛡️', description: '格挡物理攻击。', basePrice: 1100, baseExp: 80, requires: { iron: 4 }, stats: { dodgeRate: 3, defense: 20 } },
+  mercurysTreads: { id: 'mercurysTreads', name: '水银之靴', type: 'armor', slot: 'feet', quality: 'blue', element: 'water', icon: '👞', description: '抵抗魔法与控制。', basePrice: 1100, baseExp: 80, requires: { leather: 2, silver: 2 }, stats: { dodgeRate: 3, magicResist: 25 } },
+  ionianBoots: { id: 'ionianBoots', name: '明朗之靴', type: 'armor', slot: 'feet', quality: 'blue', element: 'wood', icon: '🩰', description: '技能冷却缩减。', basePrice: 950, baseExp: 70, requires: { leather: 3, herb: 2 }, stats: { dodgeRate: 5, abilityHaste: 20 } },
+
+  // === 传说装备 (Legendary) - BOSS DROPS / High Craft ===
+  infinityEdge: { id: 'infinityEdge', name: '无尽之刃', type: 'weapon', slot: 'mainHand', quality: 'orange', element: 'metal', icon: '♾️', description: '暴击伤害大幅提升。', basePrice: 3400, baseExp: 500, requires: { mithril: 3, dragonFang: 2, iron: 10 }, stats: { attack: 70, critRate: 0.2, critDamage: 0.5 } },
+  rabadonsDeathcap: { id: 'rabadonsDeathcap', name: '灭世者死亡之帽', type: 'weapon', slot: 'head', quality: 'orange', element: 'dark', icon: '🧙‍♂️', description: '法术强度极致提升。', basePrice: 3600, baseExp: 600, requires: { celestialCrystal: 3, voidCrystal: 2, cloth: 10 }, stats: { magicPower: 120 } },
+  warmogsArmor: { id: 'warmogsArmor', name: '狂徒铠甲', type: 'armor', slot: 'chest', quality: 'purple', element: 'wood', icon: '💚', description: '海量的生命值与回复。', basePrice: 3000, baseExp: 400, requires: { crystal: 10, herb: 20, leather: 5 }, stats: { hp: 800, hpRegen: 5 } }, 
+  thornmail: { id: 'thornmail', name: '荆棘之甲', type: 'armor', slot: 'chest', quality: 'purple', element: 'earth', icon: '🌵', description: '反弹伤害。', basePrice: 2700, baseExp: 350, requires: { iron: 10, stone: 10 }, stats: { defense: 60, hp: 350 } },
+  nashorsTooth: { id: 'nashorsTooth', name: '纳什之牙', type: 'weapon', slot: 'mainHand', quality: 'purple', element: 'wind', icon: '🦷', description: '攻速与法强的结合。', basePrice: 3000, baseExp: 400, requires: { dragonFang: 2, wood: 5 }, stats: { magicPower: 100, attackSpeed: 0.5 } },
+  blackCleaver: { id: 'blackCleaver', name: '黑色切割者', type: 'weapon', slot: 'mainHand', quality: 'purple', element: 'metal', icon: '🪓', description: '削弱护甲。', basePrice: 3100, baseExp: 400, requires: { iron: 10, wood: 5 }, stats: { attack: 45, hp: 350, armorPen: 25, abilityHaste: 25 } },
+  spiritVisage: { id: 'spiritVisage', name: '振奋盔甲', type: 'armor', slot: 'chest', quality: 'purple', element: 'water', icon: '👻', description: '提升治疗效果与魔抗。', basePrice: 2900, baseExp: 380, requires: { silver: 5, crystal: 5 }, stats: { hp: 450, magicResist: 40, abilityHaste: 10 } },
+  botrk: { id: 'botrk', name: '破败王者之刃', type: 'weapon', slot: 'mainHand', quality: 'purple', element: 'dark', icon: '🗡️', description: '攻击附带当前生命值伤害。', basePrice: 3300, baseExp: 450, requires: { mithril: 2, leather: 5 }, stats: { attack: 40, attackSpeed: 0.25, omnivamp: 0.1 } },
+
+  // === 神话装备 (Mythic) - BOSS DROPS ONLY (Very Rare) ===
+  krakenSlayer: { id: 'krakenSlayer', name: '海妖杀手', type: 'weapon', slot: 'mainHand', quality: 'orange', element: 'electric', icon: '🦑', description: '第三次攻击造成真实伤害。', basePrice: 5000, baseExp: 1000, requires: {}, stats: { attack: 65, attackSpeed: 0.25, critRate: 0.2, armorPen: 10 } },
+  galeforce: { id: 'galeforce', name: '狂风之力', type: 'weapon', slot: 'mainHand', quality: 'orange', element: 'wind', icon: '💨', description: '主动冲刺并斩杀。', basePrice: 5000, baseExp: 1000, requires: {}, stats: { attack: 60, attackSpeed: 0.20, critRate: 0.2, dodgeRate: 10 } },
+  ludensTempest: { id: 'ludensTempest', name: '卢登的激荡', type: 'weapon', slot: 'mainHand', quality: 'orange', element: 'electric', icon: '⚡', description: '技能造成溅射伤害。', basePrice: 5000, baseExp: 1000, requires: {}, stats: { magicPower: 80, mp: 600, abilityHaste: 20 } },
+  liandrysAnguish: { id: 'liandrysAnguish', name: '兰德里的苦楚', type: 'weapon', slot: 'mainHand', quality: 'orange', element: 'fire', icon: '👺', description: '技能造成百分比燃烧伤害。', basePrice: 5000, baseExp: 1000, requires: {}, stats: { magicPower: 80, mp: 600, abilityHaste: 20 } },
+  sunfireAegis: { id: 'sunfireAegis', name: '日炎圣盾', type: 'armor', slot: 'chest', quality: 'orange', element: 'fire', icon: '☀️', description: '持续灼烧周围敌人。', basePrice: 5000, baseExp: 1000, requires: {}, stats: { hp: 500, defense: 50, magicResist: 50, abilityHaste: 15 } },
+  divineSunderer: { id: 'divineSunderer', name: '神圣分离者', type: 'weapon', slot: 'mainHand', quality: 'orange', element: 'light', icon: '⛏️', description: '咒刃攻击回复生命。', basePrice: 5000, baseExp: 1000, requires: {}, stats: { attack: 40, hp: 400, abilityHaste: 20, armorPen: 15, omnivamp: 0.05 } },
+
+  // === 消耗品 (Consumables) ===
+  healthPotion: { id: 'healthPotion', name: '生命药水', type: 'consumable', slot: 'mainHand', quality: 'white', element: 'none', icon: '🍷', description: '回复 150 点生命值。', basePrice: 50, baseExp: 5, requires: { herb: 2 }, stats: { hp: 150 } },
+  manaPotion: { id: 'manaPotion', name: '法力药水', type: 'consumable', slot: 'mainHand', quality: 'white', element: 'none', icon: '🧪', description: '回复 100 点法力值。', basePrice: 50, baseExp: 5, requires: { herb: 1, crystal: 1 }, stats: { mp: 100 } },
+  corruptingPotion: { id: 'corruptingPotion', name: '腐败药水', type: 'consumable', slot: 'mainHand', quality: 'green', element: 'dark', icon: '🏺', description: '回复 200 HP/MP，攻击附带腐蚀。', basePrice: 150, baseExp: 10, requires: { herb: 5, voidCrystal: 1 }, stats: { hp: 200, mp: 200, attack: 5 } },
+  elixirOfIron: { id: 'elixirOfIron', name: '钢铁合剂', type: 'consumable', slot: 'mainHand', quality: 'blue', element: 'metal', icon: '🍶', description: '增加生命与韧性 (防御)。', basePrice: 500, baseExp: 20, requires: { iron: 5, herb: 5 }, stats: { hp: 300, defense: 20, magicResist: 20 } },
+  elixirOfSorcery: { id: 'elixirOfSorcery', name: '巫术合剂', type: 'consumable', slot: 'mainHand', quality: 'blue', element: 'electric', icon: '⚗️', description: '增加法强与回蓝。', basePrice: 500, baseExp: 20, requires: { crystal: 5, herb: 5 }, stats: { magicPower: 50, manaRegen: 5 } },
+  elixirOfWrath: { id: 'elixirOfWrath', name: '愤怒合剂', type: 'consumable', slot: 'mainHand', quality: 'blue', element: 'fire', icon: '🩸', description: '增加攻击与吸血。', basePrice: 500, baseExp: 20, requires: { dragonFang: 1, herb: 5 }, stats: { attack: 30, omnivamp: 0.15 } },
+};
+
+export const MERCHANTS: Record<string, MaterialMerchant> = {
+  minerTom: {
+    id: 'minerTom',
+    name: '矿工汤姆',
+    avatar: '⛏️',
+    description: '出售矿石与基础武器。',
+    materials: ['iron', 'stone', 'mithril', 'silver'],
+    equipment: ['longSword', 'dagger', 'chainVest', 'brawlersGlove'],
+    basePrices: {
+      iron: { min: 10, max: 20 },
+      stone: { min: 5, max: 15 },
+      mithril: { min: 50, max: 80 },
+      silver: { min: 20, max: 35 }
+    },
+    defaultStock: {
+        iron: { min: 5, max: 15 },
+        stone: { min: 10, max: 20 },
+        mithril: { min: 1, max: 3 },
+        silver: { min: 2, max: 5 }
+    }
+  },
+  woodcutterBill: {
+    id: 'woodcutterBill',
+    name: '伐木工比尔',
+    avatar: '🌲',
+    description: '出售木材、药草与防具。',
+    materials: ['wood', 'cloth', 'leather', 'herb', 'crystal'],
+    equipment: ['clothArmor', 'bootsOfSpeed', 'sapphireCrystal', 'rubyCrystal'],
+    basePrices: {
+      wood: { min: 8, max: 18 },
+      cloth: { min: 12, max: 25 },
+      leather: { min: 15, max: 30 },
+      herb: { min: 5, max: 12 },
+      crystal: { min: 30, max: 60 }
+    },
+    defaultStock: {
+        wood: { min: 10, max: 25 },
+        cloth: { min: 5, max: 15 },
+        leather: { min: 3, max: 10 },
+        herb: { min: 10, max: 30 },
+        crystal: { min: 0, max: 2 }
+    }
+  }
+};
+
+export const BUYER_NPCS: Record<string, BuyerNpc> = {
+    royalGuard: {
+        id: 'royalGuard',
+        name: '皇家卫兵队长',
+        avatar: '🛡️',
+        description: '为城堡守卫采购制式装备。',
+        preferredTypes: ['weapon', 'armor']
+    },
+    merchantGuild: {
+        id: 'merchantGuild',
+        name: '商会代表',
+        avatar: '💰',
+        description: '采购各种商品转卖到远方。',
+        preferredTypes: ['accessory', 'armor']
+    },
+    adventurer: {
+        id: 'adventurer',
+        name: '新手冒险家',
+        avatar: '🗡️',
+        description: '急需像样的武器去探险。',
+        preferredTypes: ['weapon']
+    },
+    alchemist: {
+        id: 'alchemist',
+        name: '宫廷炼金术士',
+        avatar: '⚗️',
+        description: '寻找稀有的药剂实验。',
+        preferredTypes: ['consumable']
+    }
+};
+
+export const MARKET_EVENTS: MarketEvent[] = [
+    {
+        id: 'normal',
+        title: '风平浪静',
+        description: '市场行情稳定，没有特别的消息。',
+        priceModifiers: {}
+    },
+    {
+        id: 'war_rumors',
+        title: '边境战事',
+        description: '边境传来战争的流言，铁矿和武器材料需求激增！',
+        priceModifiers: { iron: 1.5, mithril: 1.4, leather: 1.2 }
+    },
+    {
+        id: 'bumper_harvest',
+        title: '丰收季节',
+        description: '今年是个好年头，自然资源产量过剩。',
+        priceModifiers: { wood: 0.7, cloth: 0.7, leather: 0.8, herb: 0.6 }
+    },
+    {
+        id: 'mine_collapse',
+        title: '矿山塌方',
+        description: '主要的矿脉发生了塌方事故，矿石价格暴涨。',
+        priceModifiers: { iron: 1.8, stone: 1.6, silver: 1.5 }
+    },
+    {
+        id: 'trade_route_open',
+        title: '商路畅通',
+        description: '新的贸易路线开通了，进口货物变得更便宜。',
+        priceModifiers: { crystal: 0.6, mithril: 0.8, silver: 0.8 }
+    },
+    {
+        id: 'plague_scare',
+        title: '瘟疫恐慌',
+        description: '流感肆虐，药草的需求量急剧上升。',
+        priceModifiers: { herb: 2.0, crystal: 1.3 }
+    },
+    {
+        id: 'monster_surge',
+        title: '魔物躁动',
+        description: '野外魔物变得活跃，冒险者对装备的需求增加，但原材料运输困难。',
+        priceModifiers: { iron: 1.2, wood: 1.2, cloth: 1.2 }
+    }
+];
+
+export const ENEMIES: Enemy[] = [
+  // Normal Enemies - Scaled Up for new items
+  { 
+      id: 'slime', name: '史莱姆', level: 1, hp: 50, maxHp: 50, attack: 8, defense: 2, magicResist: 0, element: 'water', expReward: 15, goldReward: 5, description: '虚弱且缓慢。',
+      drops: [{ material: 'stone', chance: 0.3, min: 1, max: 2 }, { material: 'herb', chance: 0.4, min: 1, max: 2 }]
+  },
+  { 
+      id: 'rat', name: '巨鼠', level: 3, hp: 80, maxHp: 80, attack: 12, defense: 5, magicResist: 0, element: 'earth', expReward: 20, goldReward: 8, description: '肮脏的啮齿动物。',
+      drops: [{ material: 'leather', chance: 0.4, min: 1, max: 1 }, { material: 'herb', chance: 0.2, min: 1, max: 1 }]
+  },
+  { 
+      id: 'bat', name: '吸血蝠', level: 8, hp: 120, maxHp: 120, attack: 18, defense: 5, magicResist: 0, element: 'wind', expReward: 35, goldReward: 12, description: '很难击中。',
+      drops: []
+  },
+  { 
+      id: 'goblin', name: '哥布林', level: 10, hp: 180, maxHp: 180, attack: 25, defense: 10, magicResist: 5, element: 'wood', expReward: 50, goldReward: 20, description: '鬼鬼祟祟的小偷。',
+      drops: [{ material: 'cloth', chance: 0.3, min: 1, max: 2 }, { material: 'iron', chance: 0.2, min: 1, max: 1 }]
+  },
+  { 
+      id: 'wolf', name: '恐狼', level: 15, hp: 250, maxHp: 250, attack: 35, defense: 15, magicResist: 10, element: 'wind', expReward: 80, goldReward: 25, description: '迅捷而凶猛。',
+      drops: [{ material: 'leather', chance: 0.6, min: 1, max: 3 }, { material: 'dragonFang', chance: 0.05, min: 1, max: 1 }]
+  },
+  { 
+      id: 'skeleton', name: '骷髅兵', level: 20, hp: 400, maxHp: 400, attack: 45, defense: 30, magicResist: 15, element: 'dark', expReward: 120, goldReward: 40, description: '不死族的战士。',
+      drops: [{ material: 'iron', chance: 0.5, min: 1, max: 3 }, { material: 'silver', chance: 0.1, min: 1, max: 1 }]
+  },
+  {
+      id: 'golem', name: '石头人', level: 30, hp: 800, maxHp: 800, attack: 70, defense: 80, magicResist: 30, element: 'earth', expReward: 300, goldReward: 100, description: '坚硬无比的岩石怪物。',
+      drops: [{ material: 'stone', chance: 1.0, min: 3, max: 5 }, { material: 'crystal', chance: 0.4, min: 1, max: 2 }]
+  },
+  {
+      id: 'orc', name: '兽人狂战士', level: 35, hp: 1000, maxHp: 1000, attack: 90, defense: 40, magicResist: 20, element: 'metal', expReward: 450, goldReward: 150, description: '充满愤怒的野蛮战士。',
+      drops: [{ material: 'iron', chance: 0.6, min: 2, max: 4 }, { material: 'mithril', chance: 0.2, min: 1, max: 1 }]
+  },
+  {
+      id: 'wraith', name: '冰霜幽灵', level: 40, hp: 900, maxHp: 900, attack: 120, defense: 20, magicResist: 100, element: 'water', expReward: 600, goldReward: 180, description: '冰冷刺骨的怨灵。',
+      drops: [{ material: 'crystal', chance: 0.5, min: 2, max: 4 }, { material: 'celestialCrystal', chance: 0.1, min: 1, max: 1 }]
+  },
+  {
+      id: 'ghost_captain', name: '幽灵船长', level: 45, hp: 1800, maxHp: 1800, attack: 150, defense: 80, magicResist: 60, element: 'dark', expReward: 1000, goldReward: 300, description: '即使死亡也守护着宝藏。',
+      drops: [{ material: 'silver', chance: 0.7, min: 2, max: 5 }, { material: 'holyGem', chance: 0.2, min: 1, max: 1 }]
+  },
+  {
+      id: 'dragon', name: '红龙', level: 50, hp: 4000, maxHp: 4000, attack: 250, defense: 150, magicResist: 150, element: 'fire', expReward: 2500, goldReward: 1000, description: '传说中的生物。',
+      drops: [{ material: 'dragonScale', chance: 1.0, min: 1, max: 2 }, { material: 'dragonFang', chance: 0.8, min: 1, max: 2 }]
+  },
+  {
+      id: 'void_walker', name: '虚空行者', level: 55, hp: 3500, maxHp: 3500, attack: 300, defense: 100, magicResist: 200, element: 'dark', expReward: 3500, goldReward: 1200, description: '来自世界之外的恐怖。',
+      drops: [{ material: 'voidCrystal', chance: 0.5, min: 1, max: 3 }]
+  },
+  {
+      id: 'demon_lord', name: '恶魔领主', level: 60, hp: 6000, maxHp: 6000, attack: 450, defense: 200, magicResist: 250, element: 'dark', expReward: 5000, goldReward: 2000, description: '深渊的统治者。',
+      drops: [{ material: 'voidCrystal', chance: 0.8, min: 2, max: 5 }, { material: 'mithril', chance: 0.8, min: 5, max: 10 }]
+  },
+
+  // BOSS ENEMIES - Stats Doubled/Tripled for new power curve, Drop Tables Updated
+  {
+      id: 'boss_king_slime', name: '史莱姆王', level: 5, isBoss: true, element: 'water',
+      hp: 600, maxHp: 600, attack: 25, defense: 10, magicResist: 10, expReward: 200, goldReward: 100, 
+      description: '所有史莱姆的统治者。',
+      drops: [{ material: 'crystal', chance: 1.0, min: 1, max: 2 }],
+      equipmentDrops: [{ equipmentId: 'sapphireCrystal', chance: 0.2 }, { equipmentId: 'bootsOfSpeed', chance: 0.1 }],
+      skills: [
+          { name: '泰山压顶', damageMultiplier: 1.5, description: '高高跃起并重重砸下！', triggerChance: 0.3 },
+          { name: '粘液喷射', damageMultiplier: 1.2, description: '喷射出腐蚀性的粘液。', triggerChance: 0.4 }
+      ]
+  },
+  {
+      id: 'boss_goblin_king', name: '哥布林酋长', level: 15, isBoss: true, element: 'wood',
+      hp: 1500, maxHp: 1500, attack: 60, defense: 30, magicResist: 20, expReward: 500, goldReward: 250, 
+      description: '装备精良且极其贪婪。',
+      drops: [{ material: 'iron', chance: 1.0, min: 5, max: 10 }],
+      equipmentDrops: [{ equipmentId: 'longSword', chance: 0.15 }, { equipmentId: 'berserkersGreaves', chance: 0.05 }],
+      skills: [
+          { name: '野蛮打击', damageMultiplier: 1.8, description: '用巨大的狼牙棒猛击！', triggerChance: 0.25 },
+          { name: '号令', damageMultiplier: 0, description: '大声咆哮，提升了自己的士气（虽然没有实际效果）。', triggerChance: 0.1 }
+      ]
+  },
+  {
+      id: 'boss_lich', name: '巫妖', level: 25, isBoss: true, element: 'dark',
+      hp: 3000, maxHp: 3000, attack: 120, defense: 20, magicResist: 100, expReward: 1000, goldReward: 500, 
+      description: '掌握着死亡魔法的远古法师。',
+      drops: [{ material: 'voidCrystal', chance: 0.5, min: 1, max: 1 }],
+      equipmentDrops: [{ equipmentId: 'needlesslyLargeRod', chance: 0.1 }, { equipmentId: 'sorcerersShoes', chance: 0.1 }],
+      skills: [
+          { name: '死亡凋零', damageMultiplier: 2.0, description: '释放出吞噬生命的黑雾。', triggerChance: 0.3 },
+          { name: '寒冰箭', damageMultiplier: 1.2, description: '射出一支冰冷的魔法箭矢。', triggerChance: 0.5 }
+      ]
+  },
+  {
+      id: 'boss_titan', name: '山岭巨人', level: 35, isBoss: true, element: 'earth',
+      hp: 6000, maxHp: 6000, attack: 180, defense: 150, magicResist: 80, expReward: 2000, goldReward: 800, 
+      description: '由整座山峰苏醒而成的巨人。',
+      drops: [{ material: 'mithril', chance: 1.0, min: 2, max: 4 }],
+      equipmentDrops: [{ equipmentId: 'giantsBelt', chance: 0.2 }, { equipmentId: 'warmogsArmor', chance: 0.03 }, { equipmentId: 'thornmail', chance: 0.03 }],
+      skills: [
+          { name: '地震', damageMultiplier: 1.5, description: '猛击地面，引发强烈的地震。', triggerChance: 0.3 },
+          { name: '投掷巨石', damageMultiplier: 1.2, description: '扔出一块巨大的岩石。', triggerChance: 0.4 }
+      ]
+  },
+  {
+      id: 'boss_balrog', name: '炎魔', level: 45, isBoss: true, element: 'fire',
+      hp: 10000, maxHp: 10000, attack: 300, defense: 80, magicResist: 120, expReward: 3500, goldReward: 1200, 
+      description: '全身燃烧着地狱之火。',
+      drops: [{ material: 'dragonFang', chance: 1.0, min: 2, max: 4 }],
+      equipmentDrops: [{ equipmentId: 'sunfireAegis', chance: 0.03 }, { equipmentId: 'liandrysAnguish', chance: 0.03 }],
+      skills: [
+          { name: '烈焰风暴', damageMultiplier: 1.8, description: '召唤毁灭性的火焰风暴。', triggerChance: 0.3 },
+          { name: '斩首剑', damageMultiplier: 2.5, description: '挥舞巨大的火焰剑进行致命一击。', triggerChance: 0.1 }
+      ]
+  },
+  {
+      id: 'boss_frost_wyrm', name: '冰霜巨龙', level: 55, isBoss: true, element: 'water',
+      hp: 15000, maxHp: 15000, attack: 400, defense: 150, magicResist: 200, expReward: 6000, goldReward: 2000, 
+      description: '复活的巨龙，吐息能冻结灵魂。',
+      drops: [{ material: 'dragonScale', chance: 1.0, min: 3, max: 5 }],
+      equipmentDrops: [{ equipmentId: 'infinityEdge', chance: 0.03 }, { equipmentId: 'blackCleaver', chance: 0.03 }, { equipmentId: 'galeforce', chance: 0.03 }],
+      skills: [
+          { name: '冰霜吐息', damageMultiplier: 2.2, description: '喷吐出绝对零度的寒气。', triggerChance: 0.25 },
+          { name: '尾击', damageMultiplier: 1.3, description: '用巨大的尾巴横扫。', triggerChance: 0.4 }
+      ]
+  },
+  {
+      id: 'boss_void_god', name: '虚空之主', level: 65, isBoss: true, element: 'dark',
+      hp: 35000, maxHp: 35000, attack: 800, defense: 300, magicResist: 400, expReward: 10000, goldReward: 5000, 
+      description: '吞噬一切存在的终极黑暗。',
+      drops: [{ material: 'voidCrystal', chance: 1.0, min: 5, max: 10 }, { material: 'celestialCrystal', chance: 1.0, min: 5, max: 10 }],
+      equipmentDrops: [{ equipmentId: 'rabadonsDeathcap', chance: 0.05 }, { equipmentId: 'krakenSlayer', chance: 0.05 }, { equipmentId: 'ludensTempest', chance: 0.05 }, { equipmentId: 'divineSunderer', chance: 0.05 }],
+      skills: [
+          { name: '现实崩塌', damageMultiplier: 3.0, description: '粉碎周围的空间与现实。', triggerChance: 0.15 },
+          { name: '虚空凝视', damageMultiplier: 1.5, description: '来自深渊的注视，让人精神崩溃。', triggerChance: 0.5 }
+      ]
+  }
+];
+
+export const ZONES: Zone[] = [
+    {
+        id: 'green_plains',
+        name: '翠绿平原',
+        minLevel: 1,
+        description: '新手冒险者的试炼之地，生活着一些弱小的生物。',
+        icon: '🌿',
+        enemyIds: ['slime', 'rat'],
+        bossId: 'boss_king_slime',
+        dropRateMultiplier: 1.0
+    },
+    {
+        id: 'dark_forest',
+        name: '幽暗森林',
+        minLevel: 8,
+        description: '茂密的丛林遮蔽了阳光，危机四伏。',
+        icon: '🌲',
+        enemyIds: ['bat', 'goblin', 'wolf'],
+        bossId: 'boss_goblin_king',
+        dropRateMultiplier: 1.1
+    },
+    {
+        id: 'cursed_graveyard',
+        name: '诅咒墓地',
+        minLevel: 20,
+        description: '亡者安息之地，如今却充满了不死的怪物。',
+        icon: '🪦',
+        enemyIds: ['skeleton'],
+        bossId: 'boss_lich',
+        dropRateMultiplier: 1.2
+    },
+    {
+        id: 'rocky_mountains',
+        name: '岩石山脉',
+        minLevel: 30,
+        description: '陡峭的山峰，居住着坚硬的元素生物和蛮族。',
+        icon: '⛰️',
+        enemyIds: ['golem', 'orc'],
+        bossId: 'boss_titan',
+        dropRateMultiplier: 1.3
+    },
+    {
+        id: 'frozen_wasteland',
+        name: '冰封废土',
+        minLevel: 40,
+        description: '极寒之地，只有最强大的生物才能生存。',
+        icon: '❄️',
+        enemyIds: ['wraith', 'ghost_captain'],
+        bossId: 'boss_frost_wyrm',
+        dropRateMultiplier: 1.4
+    },
+    {
+        id: 'volcanic_cavern',
+        name: '火山熔洞',
+        minLevel: 45,
+        description: '充满了岩浆和烈焰的地下洞穴。',
+        icon: '🌋',
+        enemyIds: ['dragon'],
+        bossId: 'boss_balrog',
+        dropRateMultiplier: 1.5
+    },
+    {
+        id: 'abyssal_void',
+        name: '深渊虚空',
+        minLevel: 55,
+        description: '连接异世界的裂隙，充满混沌与黑暗。',
+        icon: '🌌',
+        enemyIds: ['void_walker', 'demon_lord'],
+        bossId: 'boss_void_god',
+        dropRateMultiplier: 2.0
+    }
+];
+
+================================================================================
+FILE: components/PlayerPanel.tsx
+================================================================================
+import React from 'react';
+import { Stats, MaterialType } from '../types';
+import { MATERIAL_NAMES, MATERIAL_ICONS } from '../constants';
+
+interface PlayerPanelProps {
+  level: number;
+  exp: number;
+  expToNext: number;
+  gold: number;
+  day: number;
+  stats: Stats;
+  materials: Partial<Record<MaterialType, number>>;
+  statPoints: number;
+  onAllocatePoint: (stat: 'strength' | 'agility' | 'intelligence' | 'stamina') => void;
+  onClose?: () => void;
+}
+
+export function PlayerPanel({ level, exp, expToNext, gold, day, stats, materials, statPoints, onAllocatePoint, onClose }: PlayerPanelProps) {
+  
+  const formatStatValue = (key: keyof Stats, value: number) => {
+    if (['critRate', 'omnivamp'].includes(key)) {
+        return `${Math.floor(value * 100)}%`;
+    }
+    if (key === 'critDamage') {
+        // Base is usually 200% (or 175% in some games), here we track bonus
+        return `+${Math.floor(value * 100)}%`;
+    }
+    if (['attackSpeed'].includes(key)) {
+        return value.toFixed(2);
+    }
+    return value;
+  };
+
+  const detailedStats: { key: keyof Stats; label: string; icon: string }[] = [
+    { key: 'magicPower', label: '法术强度', icon: '🔮' },
+    { key: 'magicResist', label: '魔法抗性', icon: '🛡️' },
+    { key: 'armorPen', label: '物理穿透', icon: '🏹' },
+    { key: 'attackSpeed', label: '攻击速度', icon: '⚔️' },
+    { key: 'critRate', label: '暴击几率', icon: '🎯' },
+    { key: 'critDamage', label: '暴击伤害', icon: '💥' },
+    { key: 'abilityHaste', label: '技能急速', icon: '⏳' },
+    { key: 'dodgeRate', label: '闪避几率', icon: '💨' },
+    { key: 'omnivamp', label: '全能吸血', icon: '🩸' },
+    { key: 'hpRegen', label: '生命回复', icon: '❤️' },
+    { key: 'manaRegen', label: '法力回复', icon: '💧' },
+  ];
+
+  return (
+    <div className="w-80 bg-gray-800 border-r border-gray-700 flex flex-col h-screen overflow-y-auto text-gray-100 shadow-2xl">
+      <div className="p-5 border-b border-gray-700 bg-gray-800 sticky top-0 flex justify-between items-start z-10">
+        <div>
+            <h1 className="text-2xl font-bold text-yellow-500 tracking-tight leading-none">传奇铁匠</h1>
+            <p className="text-gray-400 text-xs uppercase tracking-wider font-semibold mt-1">第 {day} 天</p>
+        </div>
+        {onClose && (
+            <button 
+                onClick={onClose}
+                className="text-gray-400 hover:text-white bg-gray-700/50 hover:bg-gray-700 p-1.5 rounded-lg transition-colors"
+                aria-label="Close Panel"
+            >
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                  <path fillRule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clipRule="evenodd" />
+                </svg>
+            </button>
+        )}
+      </div>
+
+      <div className="p-4 space-y-6">
+        {/* Level & Gold */}
+        <div className="bg-gray-700/40 p-4 rounded-xl border border-gray-600/50 relative overflow-hidden">
+          <div className="absolute top-0 right-0 p-4 opacity-10 text-6xl pointer-events-none">🪙</div>
+          <div className="flex justify-between items-center mb-2 relative z-10">
+              <span className="font-bold text-lg text-white">Lv. {level}</span>
+              <span className="text-yellow-400 font-mono font-bold text-lg flex items-center gap-1">
+                {gold} G
+              </span>
+          </div>
+          <div className="w-full bg-gray-900 rounded-full h-2.5 mb-1 overflow-hidden border border-gray-600 relative z-10">
+              <div 
+                className="bg-gradient-to-r from-blue-500 to-indigo-400 h-full rounded-full transition-all duration-500 ease-out shadow-[0_0_10px_rgba(59,130,246,0.5)]" 
+                style={{ width: `${Math.min((exp / expToNext) * 100, 100)}%` }}
+              ></div>
+          </div>
+          <div className="text-xs text-right text-gray-400 font-mono relative z-10">{exp} / {expToNext} XP</div>
+        </div>
+
+        {/* Stats */}
+        <div>
+          <div className="flex justify-between items-center mb-3">
+              <h3 className="text-gray-500 uppercase text-[10px] font-bold tracking-widest">基础属性</h3>
+              {statPoints > 0 && (
+                  <span className="text-xs text-yellow-400 font-bold animate-pulse bg-yellow-900/30 px-2 py-0.5 rounded border border-yellow-700/50">
+                      可用点数: {statPoints}
+                  </span>
+              )}
+          </div>
+          
+          <div className="space-y-2 text-sm">
+               {/* Main Attributes */}
+               <div className="grid grid-cols-1 gap-2 mb-6">
+                  {[
+                      { id: 'strength', label: '💪 力量 (攻击)', value: stats.strength, color: 'text-red-400' },
+                      { id: 'agility', label: '🦵 敏捷 (暴击/闪避)', value: stats.agility, color: 'text-green-400' },
+                      { id: 'intelligence', label: '🧠 智力 (法力/法强)', value: stats.intelligence, color: 'text-blue-400' },
+                      { id: 'stamina', label: '❤️ 耐力 (生命/防御)', value: stats.stamina, color: 'text-orange-400' },
+                  ].map((attr) => (
+                      <div key={attr.id} className="bg-gray-700/30 p-2.5 rounded-lg border border-gray-700/50 flex items-center justify-between group hover:border-gray-600 transition-colors">
+                          <span className="text-gray-300 font-medium">{attr.label}</span>
+                          <div className="flex items-center gap-3">
+                              <span className={`font-mono font-bold text-base ${attr.color}`}>{attr.value}</span>
+                              {statPoints > 0 && (
+                                  <button 
+                                    onClick={() => onAllocatePoint(attr.id as any)}
+                                    className="w-6 h-6 flex items-center justify-center bg-yellow-600 hover:bg-yellow-500 text-white rounded text-sm font-bold transition-all shadow-lg active:scale-95"
+                                  >
+                                      +
+                                  </button>
+                              )}
+                          </div>
+                      </div>
+                  ))}
+               </div>
+
+               <h3 className="text-gray-500 uppercase text-[10px] font-bold tracking-widest mb-3">战斗面板</h3>
+               <div className="grid grid-cols-2 gap-3 mb-4">
+                    <div className="bg-gray-800 p-3 rounded-lg border border-gray-700/50 flex flex-col items-center shadow-sm">
+                        <span className="text-[10px] text-gray-400 uppercase font-bold mb-1">生命值</span>
+                        <span className="font-mono text-green-400 font-bold text-lg">{stats.hp}<span className="text-gray-500 text-xs">/{stats.maxHp}</span></span>
+                    </div>
+                    <div className="bg-gray-800 p-3 rounded-lg border border-gray-700/50 flex flex-col items-center shadow-sm">
+                        <span className="text-[10px] text-gray-400 uppercase font-bold mb-1">法力值</span>
+                        <span className="font-mono text-blue-400 font-bold text-lg">{stats.mp}<span className="text-gray-500 text-xs">/{stats.maxMp}</span></span>
+                    </div>
+                    <div className="bg-gray-800 p-3 rounded-lg border border-gray-700/50 flex flex-col items-center shadow-sm">
+                        <span className="text-[10px] text-gray-400 uppercase font-bold mb-1">攻击力</span>
+                        <span className="font-mono text-red-400 font-bold text-lg">{stats.attack}</span>
+                    </div>
+                    <div className="bg-gray-800 p-3 rounded-lg border border-gray-700/50 flex flex-col items-center shadow-sm">
+                        <span className="text-[10px] text-gray-400 uppercase font-bold mb-1">防御力</span>
+                        <span className="font-mono text-gray-300 font-bold text-lg">{stats.defense}</span>
+                    </div>
+               </div>
+
+               {/* Detailed Stats */}
+               <div className="bg-gray-800/50 rounded-lg border border-gray-700/50 p-3 space-y-2">
+                   {detailedStats.map((ds) => {
+                       const val = stats[ds.key] || 0;
+                       return (
+                           <div key={ds.key} className="flex justify-between items-center text-xs border-b border-gray-700/50 last:border-0 pb-1 last:pb-0">
+                               <div className="flex items-center gap-2 text-gray-400">
+                                   <span>{ds.icon}</span>
+                                   <span>{ds.label}</span>
+                               </div>
+                               <span className="font-mono text-gray-200 font-bold">
+                                   {formatStatValue(ds.key, val)}
+                               </span>
+                           </div>
+                       )
+                   })}
+               </div>
+          </div>
+        </div>
+
+        {/* Materials */}
+        <div className="flex-1 mt-2">
+          <h3 className="text-gray-500 uppercase text-[10px] font-bold mb-3 tracking-widest">材料仓库</h3>
+          <div className="grid grid-cols-1 gap-2">
+              {Object.entries(materials).map(([key, amount]) => (
+                  (amount && amount > 0) ? (
+                      <div key={key} className="flex items-center justify-between bg-gray-700/30 p-2.5 rounded-lg border border-gray-700/50 group hover:bg-gray-700/50 transition-colors hover:border-gray-600">
+                          <div className="flex items-center gap-3">
+                            <span className="text-xl filter drop-shadow-md">{MATERIAL_ICONS[key] || '📦'}</span>
+                            <span className="text-sm text-gray-300 group-hover:text-white transition-colors font-medium">{MATERIAL_NAMES[key]}</span>
+                          </div>
+                          <span className="font-mono text-sm text-gray-400 font-bold group-hover:text-yellow-200">x{amount}</span>
+                      </div>
+                  ) : null
+              ))}
+               {Object.values(materials).every(m => !m) && <div className="text-gray-600 text-sm italic text-center py-6 border border-dashed border-gray-700/50 rounded-lg">库存为空</div>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+================================================================================
+FILE: components/CraftingView.tsx
+================================================================================
+import React, { useState } from 'react';
+import { EQUIPMENT_DATABASE, MATERIAL_ICONS, QUALITY_COLORS, QUALITY_BG_COLORS, MATERIAL_NAMES, STAT_TRANSLATIONS, SLOT_NAMES, ELEMENT_ICONS, ELEMENT_COLORS } from '../constants';
+import { EquipmentBase, MaterialType, Quality } from '../types';
+
+interface CraftingViewProps {
+  materials: Partial<Record<MaterialType, number>>;
+  onCraft: (blueprint: EquipmentBase) => void;
+  gold: number;
+}
+
+const CATEGORIES = [
+  { id: 'weapon', label: '武器', icon: '⚔️' },
+  { id: 'armor', label: '防具', icon: '🛡️' },
+  { id: 'accessory', label: '饰品', icon: '💍' },
+  { id: 'consumable', label: '药剂', icon: '🧪' }
+] as const;
+
+export function CraftingView({ materials, onCraft, gold }: CraftingViewProps) {
+  const [selectedType, setSelectedType] = useState<'weapon' | 'armor' | 'accessory' | 'consumable'>('weapon');
+
+  const blueprints = Object.values(EQUIPMENT_DATABASE).filter(item => item.type === selectedType);
+
+  const canCraft = (blueprint: EquipmentBase) => {
+    if (gold < blueprint.basePrice * 0.1) return false; // Crafting cost
+    for (const [mat, amount] of Object.entries(blueprint.requires)) {
+      if ((materials[mat as MaterialType] || 0) < (amount || 0)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return (
+    <div className="p-4 md:p-6 h-full flex flex-col">
+      {/* Category Tabs */}
+      <div className="grid grid-cols-4 gap-2 mb-6 bg-gray-800/50 p-1.5 rounded-xl border border-gray-700/50 shrink-0">
+        {CATEGORIES.map((cat) => (
+          <button
+            key={cat.id}
+            onClick={() => setSelectedType(cat.id)}
+            className={`
+              relative flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 py-2 rounded-lg font-bold text-xs md:text-sm transition-all duration-300
+              ${selectedType === cat.id
+                ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30'
+                : 'text-gray-400 hover:text-gray-100 hover:bg-gray-700/50'
+              }
+            `}
+          >
+            <span className="text-base md:text-lg">{cat.icon}</span>
+            <span>{cat.label}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 overflow-y-auto pb-20 no-scrollbar">
+        {blueprints.length === 0 ? (
+            <div className="col-span-full text-center py-10 text-gray-500 italic">
+                暂时没有该类别的蓝图。
+            </div>
+        ) : blueprints.map((item) => {
+          const craftable = canCraft(item);
+          return (
+            <div
+              key={item.id}
+              className={`relative bg-gray-800 border rounded-xl p-4 transition-all flex flex-col ${
+                craftable 
+                  ? 'border-gray-600 hover:border-blue-500/50 hover:shadow-lg hover:shadow-blue-500/10' 
+                  : 'border-gray-800 opacity-60 grayscale-[0.5]'
+              }`}
+            >
+              <div className="flex justify-between items-start mb-3">
+                <div className="flex items-center gap-3">
+                    <div className={`w-12 h-12 rounded-lg flex items-center justify-center text-2xl bg-gray-700 shrink-0 relative`}>
+                        {item.icon}
+                        {item.element && item.element !== 'none' && (
+                             <div className={`absolute -top-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center shadow-md border border-gray-700 text-xs ${ELEMENT_COLORS[item.element].split(' ')[1]}`}>
+                                {ELEMENT_ICONS[item.element]}
+                             </div>
+                        )}
+                    </div>
+                    {item.slot && (
+                         <div className="flex flex-col">
+                            <span className="text-[10px] text-gray-500 uppercase font-bold tracking-wider leading-none mb-1">部位</span>
+                            <span className="text-[10px] bg-gray-700 text-gray-300 px-1.5 py-0.5 rounded border border-gray-600 text-center">
+                                {SLOT_NAMES[item.slot]}
+                            </span>
+                         </div>
+                    )}
+                </div>
+
+                <div className="flex flex-col items-end">
+                   <span className="text-xs text-gray-500">基础经验</span>
+                   <span className="text-blue-400 text-sm font-bold">+{item.baseExp}</span>
+                </div>
+              </div>
+              
+              <h3 className="font-bold text-lg text-gray-100 mb-1">{item.name}</h3>
+              <p className="text-xs text-gray-400 mb-4 h-8 line-clamp-2">{item.description}</p>
+
+              {/* Stats Preview */}
+              <div className="mb-4">
+                  <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
+                      {item.type === 'consumable' ? '效果' : '基础属性'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-1 bg-black/20 p-2 rounded text-xs">
+                    {Object.entries(item.stats).map(([k, v]) => (
+                        <div key={k} className="flex justify-between items-center text-gray-300">
+                            <span className="opacity-70">{STAT_TRANSLATIONS[k] || k}</span>
+                            <span className="font-mono text-white">+{v}</span>
+                        </div>
+                    ))}
+                  </div>
+              </div>
+
+              <div className="bg-gray-900/50 rounded-lg p-3 mb-4 space-y-2 mt-auto">
+                <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">需求</div>
+                {Object.entries(item.requires).map(([mat, amt]) => {
+                  const has = materials[mat as MaterialType] || 0;
+                  return (
+                    <div key={mat} className="flex justify-between text-sm">
+                      <span className="flex items-center gap-2 text-gray-300">
+                        <span>{MATERIAL_ICONS[mat]}</span>
+                        {MATERIAL_NAMES[mat]}
+                      </span>
+                      <span className={has >= (amt as number) ? 'text-green-400' : 'text-red-400'}>
+                        {has} / {amt}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <button
+                disabled={!craftable}
+                onClick={() => onCraft(item)}
+                className={`w-full py-2 rounded-lg font-bold text-sm transition-all active:scale-95 ${
+                  craftable
+                    ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white hover:from-blue-500 hover:to-indigo-500 shadow-lg shadow-blue-900/20'
+                    : 'bg-gray-700 text-gray-500 cursor-not-allowed'
+                }`}
+              >
+                {craftable ? (item.type === 'consumable' ? '炼制药剂' : '打造物品') : '资源不足'}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+================================================================================
+FILE: components/MarketView.tsx
+================================================================================
+import React, { useState } from 'react';
+import { MERCHANTS, BUYER_NPCS, MATERIAL_ICONS, MATERIAL_NAMES, EQUIPMENT_DATABASE, QUALITY_COLORS, QUALITY_BG_COLORS } from '../constants';
+import { MaterialMerchant, MaterialType, MarketTrend, MarketEvent, BuyerOffer, CraftedItem } from '../types';
+
+interface MarketViewProps {
+  gold: number;
+  marketPrices: MarketTrend;
+  currentEvent: MarketEvent;
+  buyerOffers: BuyerOffer[];
+  inventory: CraftedItem[];
+  merchantStocks: Record<string, Record<string, number>>;
+  onBuy: (merchantId: string, itemKey: string, price: number, isEquipment?: boolean) => void;
+  onSellToNpc: (offerId: string, itemUniqueId: string, price: number) => void;
+}
+
+export function MarketView({ gold, marketPrices, currentEvent, buyerOffers, inventory, merchantStocks, onBuy, onSellToNpc }: MarketViewProps) {
+  const [activeTab, setActiveTab] = useState<'buy' | 'sell'>('buy');
+
+  // Helper to calculate profit for a specific item based on current material prices
+  const calculateItemValue = (item: CraftedItem, multiplier: number) => {
+    // 1. Calculate raw material cost at CURRENT market prices
+    let currentMaterialCost = 0;
+    Object.entries(item.requires).forEach(([mat, amount]) => {
+        const price = marketPrices[mat as MaterialType] || 10;
+        currentMaterialCost += price * (amount as number);
+    });
+
+    // 2. Apply multiplier
+    return Math.floor(currentMaterialCost * multiplier);
+  };
+
+  return (
+    <div className="p-6 h-full flex flex-col overflow-hidden">
+      {/* Market News Header */}
+      <div className="shrink-0 mb-6 bg-gradient-to-r from-gray-800 to-gray-900 border border-gray-700 p-4 rounded-xl shadow-lg relative overflow-hidden">
+        <div className="absolute top-0 right-0 p-4 opacity-10 text-6xl">📰</div>
+        <div className="relative z-10">
+            <div className="flex items-center justify-between mb-1">
+                <span className="text-xs font-bold text-blue-400 uppercase tracking-widest">今日行情</span>
+                <span className="text-xs text-gray-500">金币: <span className="text-yellow-400 font-mono text-base">{gold}</span></span>
+            </div>
+            <h2 className={`text-xl font-bold ${currentEvent.id === 'normal' ? 'text-white' : 'text-yellow-300'}`}>
+                {currentEvent.title}
+            </h2>
+            <p className="text-sm text-gray-400 mt-1">{currentEvent.description}</p>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex gap-2 mb-4 shrink-0">
+          <button 
+            onClick={() => setActiveTab('buy')}
+            className={`flex-1 py-2 rounded-lg font-bold transition-all ${activeTab === 'buy' ? 'bg-yellow-600 text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700'}`}
+          >
+            购买货物
+          </button>
+          <button 
+            onClick={() => setActiveTab('sell')}
+            className={`flex-1 py-2 rounded-lg font-bold transition-all ${activeTab === 'sell' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700'}`}
+          >
+            出售装备 (收购商)
+          </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto pb-20">
+        {activeTab === 'buy' ? (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {Object.values(MERCHANTS).map((merchant) => (
+                <div key={merchant.id} className="bg-gray-800 border border-gray-700 rounded-xl p-5">
+                    <div className="flex items-center gap-4 mb-4 border-b border-gray-700 pb-4">
+                    <div className="w-16 h-16 bg-gray-700 rounded-full flex items-center justify-center text-3xl border border-gray-600">
+                        {merchant.avatar}
+                    </div>
+                    <div>
+                        <h3 className="font-bold text-lg text-white">{merchant.name}</h3>
+                        <p className="text-sm text-gray-400">{merchant.description}</p>
+                        <p className="text-xs text-yellow-500 mt-1">每日库存有限</p>
+                    </div>
+                    </div>
+
+                    <div className="space-y-3">
+                        <h4 className="text-xs font-bold text-gray-500 uppercase">材料</h4>
+                        {merchant.materials.map((mat) => {
+                            const currentPrice = marketPrices[mat] || merchant.basePrices[mat].min;
+                            const stock = merchantStocks[merchant.id]?.[mat] ?? 0;
+                            const canAfford = gold >= currentPrice;
+                            const hasStock = stock > 0;
+                            
+                            const baseAvg = (merchant.basePrices[mat].min + merchant.basePrices[mat].max) / 2;
+                            const priceTrend = currentPrice > baseAvg * 1.2 ? 'text-red-400' : currentPrice < baseAvg * 0.8 ? 'text-green-400' : 'text-yellow-400';
+                            const trendArrow = currentPrice > baseAvg * 1.2 ? '▲' : currentPrice < baseAvg * 0.8 ? '▼' : '';
+                            
+                            return (
+                            <div key={mat} className="flex items-center justify-between bg-gray-900/50 p-3 rounded-lg group hover:bg-gray-900 transition-colors">
+                                <div className="flex items-center gap-3">
+                                <span className="text-2xl">{MATERIAL_ICONS[mat]}</span>
+                                <div className="flex flex-col">
+                                    <span className="font-medium text-gray-200">{MATERIAL_NAMES[mat]}</span>
+                                    <span className={`text-xs ${hasStock ? 'text-gray-500' : 'text-red-500 font-bold'}`}>
+                                        库存: {stock}
+                                    </span>
+                                </div>
+                                </div>
+                                
+                                <button
+                                onClick={() => onBuy(merchant.id, mat, currentPrice, false)}
+                                disabled={!canAfford || !hasStock}
+                                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all active:scale-95 ${
+                                    canAfford && hasStock
+                                    ? 'bg-gray-700 text-white hover:bg-green-600 hover:text-white'
+                                    : 'bg-gray-800 text-gray-600 cursor-not-allowed opacity-50'
+                                }`}
+                                >
+                                <span className={priceTrend}>{trendArrow} 💰 {currentPrice}</span>
+                                </button>
+                            </div>
+                            );
+                        })}
+
+                        {merchant.equipment && merchant.equipment.length > 0 && (
+                            <>
+                                <h4 className="text-xs font-bold text-gray-500 uppercase mt-4">装备 (基础)</h4>
+                                {merchant.equipment.map((eqId) => {
+                                    const item = EQUIPMENT_DATABASE[eqId];
+                                    if (!item) return null;
+                                    const price = item.basePrice * 1.2; // 20% markup for finished goods
+                                    const canAfford = gold >= price;
+
+                                    return (
+                                        <div key={eqId} className={`flex items-center justify-between bg-gray-900/50 p-3 rounded-lg group hover:bg-gray-900 transition-colors border border-transparent hover:border-gray-600`}>
+                                            <div className="flex items-center gap-3">
+                                                <span className="text-2xl">{item.icon}</span>
+                                                <div className="flex flex-col">
+                                                    <span className={`font-medium text-sm ${QUALITY_COLORS[item.quality]}`}>{item.name}</span>
+                                                    <span className="text-xs text-gray-500 line-clamp-1">{item.description}</span>
+                                                </div>
+                                            </div>
+                                            
+                                            <button
+                                                onClick={() => onBuy(merchant.id, eqId, price, true)}
+                                                disabled={!canAfford}
+                                                className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-bold transition-all active:scale-95 ${
+                                                    canAfford
+                                                    ? 'bg-blue-900/30 text-blue-300 hover:bg-blue-600 hover:text-white border border-blue-800'
+                                                    : 'bg-gray-800 text-gray-600 cursor-not-allowed opacity-50'
+                                                }`}
+                                            >
+                                                💰 {Math.floor(price)}
+                                            </button>
+                                        </div>
+                                    );
+                                })}
+                            </>
+                        )}
+                    </div>
+                </div>
+                ))}
+            </div>
+        ) : (
+            <div className="space-y-4">
+                {buyerOffers.length === 0 && (
+                    <div className="text-center text-gray-500 py-10 bg-gray-800/50 rounded-xl border border-dashed border-gray-700">
+                        今日没有收购商前来。
+                    </div>
+                )}
+                
+                {buyerOffers.map(offer => {
+                    const buyer = BUYER_NPCS[offer.buyerId];
+                    // Filter inventory for matching items
+                    const eligibleItems = inventory.filter(item => {
+                        if (offer.wantedSpecificId && item.id !== offer.wantedSpecificId) return false;
+                        if (offer.wantedType !== 'any' && item.type !== offer.wantedType) return false;
+                        return true;
+                    });
+
+                    return (
+                        <div key={offer.id} className="bg-gray-800 border border-gray-700 rounded-xl p-5 relative overflow-hidden">
+                             <div className="flex justify-between items-start mb-4">
+                                <div className="flex items-center gap-4">
+                                    <div className="w-14 h-14 bg-blue-900/30 rounded-full flex items-center justify-center text-3xl border border-blue-500/30">
+                                        {buyer.avatar}
+                                    </div>
+                                    <div>
+                                        <div className="flex items-center gap-2">
+                                            <h3 className="font-bold text-lg text-white">{buyer.name}</h3>
+                                            <span className="bg-blue-900 text-blue-300 text-[10px] px-2 py-0.5 rounded uppercase font-bold tracking-wider">收购</span>
+                                        </div>
+                                        <p className="text-sm text-gray-300 italic">"{offer.description}"</p>
+                                    </div>
+                                </div>
+                                <div className="text-right">
+                                    <div className="text-xs text-gray-500 uppercase tracking-wider mb-1">需求数量</div>
+                                    <div className="text-2xl font-mono font-bold text-white">{offer.currentQuantity} / {offer.quantityNeeded}</div>
+                                </div>
+                             </div>
+
+                             <div className="bg-gray-900/50 rounded-lg p-3">
+                                <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 flex justify-between">
+                                    <span>符合条件的库存物品</span>
+                                    <span>收购价 (原材料成本 x {offer.priceMultiplier.toFixed(1)})</span>
+                                </div>
+                                
+                                {eligibleItems.length === 0 ? (
+                                    <div className="text-sm text-gray-500 text-center py-2">你没有符合要求的物品</div>
+                                ) : (
+                                    <div className="grid grid-cols-1 gap-2 max-h-40 overflow-y-auto pr-2">
+                                        {eligibleItems.map(item => {
+                                            const sellPrice = calculateItemValue(item, offer.priceMultiplier);
+                                            return (
+                                                <div key={item.uniqueId} className="flex items-center justify-between bg-gray-800 p-2 rounded border border-gray-700">
+                                                    <div className="flex items-center gap-2">
+                                                        <span className="text-xl">{item.icon}</span>
+                                                        <div>
+                                                            <div className={`text-sm font-bold ${QUALITY_COLORS[item.quality]}`}>{item.name}</div>
+                                                            <div className="text-[10px] text-gray-500">成本: {Math.floor(sellPrice / offer.priceMultiplier)}</div>
+                                                        </div>
+                                                    </div>
+                                                    <button 
+                                                        onClick={() => onSellToNpc(offer.id, item.uniqueId, sellPrice)}
+                                                        className="bg-green-700 hover:bg-green-600 text-white text-xs font-bold px-3 py-1.5 rounded flex items-center gap-1 transition-colors"
+                                                    >
+                                                        <span>卖出</span>
+                                                        <span className="text-yellow-300">💰 {sellPrice}</span>
+                                                    </button>
+                                                </div>
+                                            )
+                                        })}
+                                    </div>
+                                )}
+                             </div>
+                        </div>
+                    );
+                })}
+            </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+================================================================================
+FILE: components/InventoryView.tsx
+================================================================================
+import React from 'react';
+import { CraftedItem, EquipmentSlot } from '../types';
+import { QUALITY_COLORS, QUALITY_BG_COLORS, QUALITY_NAMES, STAT_TRANSLATIONS, SLOT_NAMES, ELEMENT_ICONS, ELEMENT_COLORS } from '../constants';
+
+interface InventoryViewProps {
+  inventory: CraftedItem[];
+  equipped: Partial<Record<EquipmentSlot, CraftedItem>>;
+  onEquip: (item: CraftedItem) => void;
+  onSell: (item: CraftedItem) => void;
+}
+
+const EQUIPMENT_SLOTS: EquipmentSlot[] = [
+    'head', 'necklace', 
+    'chest', 'offHand', 
+    'mainHand', 'offHand',
+    'hands', 'ring',
+    'legs', 'feet', 'belt', 
+    'earring' 
+];
+
+// Organized layout
+const SLOTS_LAYOUT = [
+    { id: 'head', icon: '⛑️' },
+    { id: 'necklace', icon: '📿' },
+    { id: 'earring', icon: '👂' },
+    { id: 'chest', icon: '🥋' },
+    { id: 'mainHand', icon: '⚔️' },
+    { id: 'offHand', icon: '🛡️' },
+    { id: 'hands', icon: '🧤' },
+    { id: 'belt', icon: '🛑' },
+    { id: 'legs', icon: '🦵' },
+    { id: 'feet', icon: '👢' },
+    { id: 'ring', icon: '💍' },
+];
+
+export function InventoryView({ inventory, equipped, onEquip, onSell }: InventoryViewProps) {
+  const getItemStyles = (quality: string) => {
+    return `${QUALITY_BG_COLORS[quality as keyof typeof QUALITY_BG_COLORS]} ${QUALITY_COLORS[quality as keyof typeof QUALITY_COLORS]}`;
+  };
+
+  const EmptySlot = ({ slot, icon }: { slot: string; icon: string }) => (
+    <div className="aspect-square bg-gray-800/30 border border-dashed border-gray-700 rounded-xl flex flex-col items-center justify-center text-gray-600 gap-1 hover:bg-gray-800/50 transition-colors">
+      <span className="text-2xl opacity-40">{icon}</span>
+      <span className="text-[10px] font-bold uppercase tracking-wider">{SLOT_NAMES[slot as EquipmentSlot]}</span>
+    </div>
+  );
+
+  const EquippedItem = ({ item, slot }: { item: CraftedItem; slot: string }) => (
+    <div className={`relative aspect-square border-2 rounded-xl p-1 flex flex-col items-center justify-between transition-all ${getItemStyles(item.quality)} group cursor-default shadow-md overflow-hidden`}>
+        {/* Slot Name moved to top flow to avoid overlap */}
+        <div className="w-full text-center flex justify-center items-center relative">
+            <span className="text-[9px] font-bold uppercase bg-black/20 px-1.5 py-0.5 rounded text-white/70 inline-block leading-none transform scale-90">{SLOT_NAMES[slot as EquipmentSlot]}</span>
+            {item.element && item.element !== 'none' && (
+                <div className={`absolute right-0 top-0 text-[10px] w-4 h-4 rounded-full flex items-center justify-center shadow-sm ${ELEMENT_COLORS[item.element].split(' ')[1]}`}>
+                    {ELEMENT_ICONS[item.element]}
+                </div>
+            )}
+        </div>
+        
+        {/* Icon centered in remaining space */}
+        <div className="flex-1 flex items-center justify-center -mt-1">
+            <div className="text-3xl filter drop-shadow-lg transform group-hover:scale-110 transition-transform">{item.icon}</div>
+        </div>
+        
+        {/* Item Name at bottom */}
+        <div className="text-center w-full">
+            <div className="font-bold text-[10px] truncate px-1 bg-black/20 rounded py-0.5">{item.name}</div>
+        </div>
+        
+        {/* Hover Stats Overlay */}
+        <div className="absolute inset-0 bg-gray-900/95 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center p-2 text-xs text-gray-300 z-10 pointer-events-none border border-gray-600">
+            {Object.entries(item.stats).slice(0, 3).map(([k, v]) => (
+                <div key={k} className="flex justify-between w-full">
+                    <span className="text-gray-400 scale-90 origin-left">{STAT_TRANSLATIONS[k] || k}</span>
+                    <span className="text-white font-mono">+{v}</span>
+                </div>
+            ))}
+             {Object.keys(item.stats).length > 3 && <span className="text-[9px] text-gray-500">...</span>}
+        </div>
+    </div>
+  );
+
+  return (
+    <div className="p-6 h-full overflow-y-auto pb-20">
+      {/* Equipped Section */}
+      <div className="mb-8">
+        <h2 className="text-xl font-bold text-white mb-4 flex items-center gap-2">
+            <span>🛡️</span> 当前装备
+        </h2>
+        <div className="grid grid-cols-5 md:grid-cols-6 lg:grid-cols-6 gap-3 max-w-4xl mx-auto bg-gray-800/50 p-4 rounded-2xl border border-gray-700/50">
+            {SLOTS_LAYOUT.map((slotInfo) => {
+                const item = equipped[slotInfo.id as EquipmentSlot];
+                return item 
+                    ? <EquippedItem key={slotInfo.id} item={item} slot={slotInfo.id} /> 
+                    : <EmptySlot key={slotInfo.id} slot={slotInfo.id} icon={slotInfo.icon} />;
+            })}
+        </div>
+      </div>
+
+      {/* Inventory Section */}
+      <div>
+        <h2 className="text-xl font-bold text-white mb-4 flex items-center gap-2">
+            <span>🎒</span> 背包 ({inventory.length} 物品)
+        </h2>
+        
+        {inventory.length === 0 ? (
+            <div className="text-center py-12 bg-gray-800/50 rounded-xl border border-dashed border-gray-700 text-gray-500">
+                背包是空的。去打造点什么吧！
+            </div>
+        ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {inventory.map((item) => (
+                    <div key={item.uniqueId} className={`flex flex-col gap-2 p-3 rounded-lg border bg-gray-800 transition-all hover:bg-gray-750 ${QUALITY_BG_COLORS[item.quality]}`}>
+                        <div className="flex items-center gap-3">
+                            <div className="w-12 h-12 flex items-center justify-center text-2xl bg-black/20 rounded-md shrink-0 relative">
+                                {item.icon}
+                                {item.element && item.element !== 'none' && (
+                                    <div className={`absolute -top-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center shadow-md border border-gray-700 text-xs ${ELEMENT_COLORS[item.element].split(' ')[1]}`}>
+                                        {ELEMENT_ICONS[item.element]}
+                                    </div>
+                                )}
+                            </div>
+                            <div className="flex-1 min-w-0">
+                                <div className="flex items-center gap-2">
+                                    <h4 className={`font-bold text-sm truncate ${QUALITY_COLORS[item.quality]}`}>{item.name}</h4>
+                                    {item.type === 'consumable' && <span className="text-[10px] bg-purple-900/50 text-purple-300 px-1 rounded">药剂</span>}
+                                    {item.slot && <span className="text-[10px] bg-gray-700 text-gray-300 px-1 rounded border border-gray-600">{SLOT_NAMES[item.slot]}</span>}
+                                </div>
+                                <span className="text-[10px] uppercase tracking-wider opacity-70 border border-current px-1 rounded">{QUALITY_NAMES[item.quality]}</span>
+                            </div>
+                        </div>
+
+                        {/* Detailed Stats Grid */}
+                        <div className="grid grid-cols-2 gap-x-2 gap-y-1 bg-black/20 p-2 rounded text-xs">
+                             {Object.entries(item.stats).map(([k, v]) => (
+                                <div key={k} className="flex justify-between items-center text-gray-300">
+                                    <span className="opacity-70">{STAT_TRANSLATIONS[k] || k}</span>
+                                    <span className="font-mono text-white">+{v}</span>
+                                </div>
+                            ))}
+                        </div>
+
+                        <div className="flex gap-2 mt-auto">
+                            {item.type !== 'consumable' && (
+                                <button 
+                                    onClick={() => onEquip(item)}
+                                    className="flex-1 py-1.5 bg-gray-900 hover:bg-blue-600 text-gray-300 hover:text-white text-xs rounded transition-colors"
+                                >
+                                    装备
+                                </button>
+                            )}
+                            <button 
+                                onClick={() => onSell(item)}
+                                className="flex-1 py-1.5 bg-gray-900 hover:bg-red-600 text-gray-300 hover:text-white text-xs rounded transition-colors flex items-center justify-center gap-1"
+                            >
+                                <span>💰</span> {Math.floor(item.basePrice * 0.5)}
+                            </button>
+                        </div>
+                    </div>
+                ))}
+            </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+================================================================================
+FILE: components/OrdersView.tsx
+================================================================================
+import React from 'react';
+import { GameOrder, CraftedItem, Quality } from '../types';
+import { QUALITY_COLORS, QUALITY_NAMES } from '../constants';
+
+interface OrdersViewProps {
+  orders: GameOrder[];
+  inventory: CraftedItem[];
+  onFulfill: (orderId: string, itemId: string) => void;
+}
+
+export function OrdersView({ orders, inventory, onFulfill }: OrdersViewProps) {
+  const getMatchingItems = (order: GameOrder) => {
+    return inventory.filter(item => 
+        item.id === order.equipmentId && 
+        isQualitySufficient(item.quality, order.requiredQuality)
+    );
+  };
+
+  const isQualitySufficient = (itemQ: Quality, reqQ: Quality) => {
+    const ranks = ['white', 'green', 'blue', 'purple', 'orange'];
+    return ranks.indexOf(itemQ) >= ranks.indexOf(reqQ);
+  };
+
+  return (
+    <div className="p-6 h-full overflow-y-auto pb-20">
+       <div className="mb-6">
+        <h2 className="text-xl font-bold text-white mb-2">委托板</h2>
+        <p className="text-gray-400 text-sm">完成村民的订单以赚取金币和声望。</p>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {orders.map((order) => {
+            const matchingItems = getMatchingItems(order);
+            const canFulfill = matchingItems.length > 0;
+
+            return (
+                <div key={order.id} className="bg-gray-800 border border-gray-700 p-5 rounded-xl shadow-sm relative overflow-hidden group hover:border-gray-600 transition-all">
+                    <div className="flex items-start justify-between mb-4">
+                        <div className="flex items-center gap-3">
+                            <div className="w-12 h-12 bg-gray-700 rounded-full flex items-center justify-center text-2xl border-2 border-gray-600">
+                                {order.npc.avatar}
+                            </div>
+                            <div>
+                                <div className="font-bold text-gray-200">{order.npc.name}</div>
+                                <div className="text-xs text-gray-500 uppercase">{order.npc.type}</div>
+                            </div>
+                        </div>
+                        <div className="text-right">
+                             <div className="text-xs text-gray-500 mb-1">奖励</div>
+                             <div className="font-bold text-yellow-400 text-lg">💰 {order.price}</div>
+                             <div className="text-xs text-blue-400">+{order.exp} XP</div>
+                        </div>
+                    </div>
+
+                    <div className="bg-gray-900/50 p-3 rounded-lg mb-4 text-sm text-gray-300 italic border-l-2 border-gray-600">
+                        "{order.message}"
+                    </div>
+
+                    <div className="flex items-center justify-between text-sm mb-4">
+                        <span className="text-gray-400">需求：</span>
+                        <div className={`font-medium ${QUALITY_COLORS[order.requiredQuality]}`}>
+                            {order.requiredQuality !== 'white' && <span>{QUALITY_NAMES[order.requiredQuality]} </span>}
+                            {/* We need the name of the equipment ID here, but let's just use ID for now or lookup if we had the DB passed in */}
+                             物品
+                        </div>
+                    </div>
+
+                    {canFulfill ? (
+                        <div className="space-y-2">
+                            <div className="text-xs text-green-400 font-bold uppercase tracking-wider mb-2">可用物品：</div>
+                            {matchingItems.slice(0, 2).map(item => (
+                                <button
+                                    key={item.uniqueId}
+                                    onClick={() => onFulfill(order.id, item.uniqueId)}
+                                    className="w-full flex items-center justify-between p-2 bg-green-900/20 hover:bg-green-900/40 border border-green-900/50 rounded transition-colors text-sm"
+                                >
+                                    <span className={`${QUALITY_COLORS[item.quality]}`}>{item.name}</span>
+                                    <span className="text-xs text-gray-400">交付 ➤</span>
+                                </button>
+                            ))}
+                        </div>
+                    ) : (
+                        <div className="p-2 bg-red-900/10 border border-red-900/20 rounded text-center text-red-400 text-sm">
+                            缺少所需物品
+                        </div>
+                    )}
+                </div>
+            );
+        })}
+        {orders.length === 0 && (
+            <div className="col-span-full py-12 text-center text-gray-500">
+                今天没有订单。明天再来看看吧！
+            </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+================================================================================
+FILE: components/BattleView.tsx
+================================================================================
+import React, { useState, useEffect } from 'react';
+import { Enemy, Stats, LootResult, Zone, CraftedItem, ElementType, EquipmentSlot } from '../types';
+import { ENEMIES, ZONES, MATERIAL_ICONS, MATERIAL_NAMES, STAT_TRANSLATIONS, getElementMultiplier, ELEMENT_ICONS, ELEMENT_NAMES, ELEMENT_COLORS, EQUIPMENT_DATABASE, QUALITY_NAMES } from '../constants';
+
+interface BattleViewProps {
+  stats: Stats;
+  playerLevel: number;
+  inventory: CraftedItem[];
+  equipped: Partial<Record<EquipmentSlot, CraftedItem>>;
+  explorationProgress: Record<string, number>;
+  onVictory: (loot: LootResult) => void;
+  onDefeat: () => void;
+  onConsumeItem: (item: CraftedItem) => void;
+  onExploreUpdate: (zoneId: string, amount: number) => void;
+}
+
+export function BattleView({ stats, playerLevel, inventory, equipped, explorationProgress, onVictory, onDefeat, onConsumeItem, onExploreUpdate }: BattleViewProps) {
+  const [selectedZone, setSelectedZone] = useState<Zone | null>(null);
+  const [enemyQueue, setEnemyQueue] = useState<Enemy[]>([]);
+  const [currentEnemyIndex, setCurrentEnemyIndex] = useState(0);
+  const [accumulatedLoot, setAccumulatedLoot] = useState<LootResult | null>(null);
+  
+  const [combatLog, setCombatLog] = useState<string[]>([]);
+  const [isFighting, setIsFighting] = useState(false);
+  
+  // Battle State
+  const [playerHp, setPlayerHp] = useState(stats.hp || 100);
+  const [playerMp, setPlayerMp] = useState(stats.mp || 50); 
+  const [enemyHp, setEnemyHp] = useState(0);
+  const [turnProcessing, setTurnProcessing] = useState(false);
+  const [showInventory, setShowInventory] = useState(false);
+  const [battleBuffs, setBattleBuffs] = useState<Stats>({});
+
+  const activeEnemy = enemyQueue[currentEnemyIndex];
+
+  // Effect to update player HP if stats change (e.g. equipment change while not fighting)
+  useEffect(() => {
+    if (!isFighting) {
+      setPlayerHp(stats.hp || 100);
+      setPlayerMp(stats.mp || 50);
+      setBattleBuffs({});
+    }
+  }, [stats, isFighting]);
+
+  // Regen Effect (HP & MP)
+  useEffect(() => {
+      if (!isFighting) return;
+      
+      const mpRegen = stats.manaRegen || 1;
+      const hpRegen = stats.hpRegen || 0;
+
+      const interval = setInterval(() => {
+          setPlayerMp(prev => Math.min(stats.maxMp || 50, prev + mpRegen));
+          if (hpRegen > 0) {
+              setPlayerHp(prev => Math.min(stats.maxHp || 100, prev + hpRegen));
+          }
+      }, 1000);
+
+      return () => clearInterval(interval);
+  }, [isFighting, stats.manaRegen, stats.maxMp, stats.hpRegen, stats.maxHp]);
+
+  const enterZone = (zone: Zone, specificEnemyId?: string) => {
+      if (playerLevel < zone.minLevel) return;
+      
+      const progress = explorationProgress[zone.id] || 0;
+      let enemies: Enemy[] = [];
+
+      if (specificEnemyId) {
+          // Boss challenge - Single Enemy
+          const enemy = ENEMIES.find(e => e.id === specificEnemyId);
+          if (enemy) enemies.push(enemy);
+      } else {
+          // Exploration Wave Logic
+          let numEnemies = 1;
+          if (progress >= 50) numEnemies = 4;
+          else if (progress >= 20) numEnemies = Math.floor(Math.random() * 2) + 2; // 2 or 3
+
+          for (let i = 0; i < numEnemies; i++) {
+               const enemyId = zone.enemyIds[Math.floor(Math.random() * zone.enemyIds.length)];
+               const enemy = ENEMIES.find(e => e.id === enemyId);
+               if (enemy) enemies.push(enemy);
+          }
+      }
+      
+      if (enemies.length > 0) {
+          setSelectedZone(zone);
+          setEnemyQueue(enemies);
+          setCurrentEnemyIndex(0);
+          setAccumulatedLoot({ gold: 0, exp: 0, materials: {}, items: [] });
+          startFight(enemies[0], true);
+      } else {
+          console.error("No enemies found for zone", zone.id);
+      }
+  };
+
+  const startFight = (enemy: Enemy, isFirst: boolean) => {
+    setEnemyHp(enemy.hp);
+    if (isFirst) {
+        setPlayerHp(stats.hp || 100);
+        setPlayerMp(stats.mp || 50);
+        setBattleBuffs({});
+        setCombatLog([`你进入了 ${selectedZone?.name}。`]);
+    }
+    
+    // Check level difference for warning
+    const levelDiff = playerLevel - enemy.level;
+    let warning = "";
+    if (levelDiff > 10) warning = " (收益惩罚: -100%)";
+    else if (levelDiff > 5) warning = " (收益惩罚: -50%)";
+
+    const waveMsg = enemyQueue.length > 1 ? `[第 ${currentEnemyIndex + 1}/${enemyQueue.length} 波] ` : '';
+    setCombatLog(prev => [...prev, `⚔️ ${waveMsg}遭遇了 ${enemy.isBoss ? '👑' : ''}Lv.${enemy.level} ${enemy.name}!${warning}`]);
+    
+    setIsFighting(true);
+    setTurnProcessing(false);
+  };
+
+  const mergeLoot = (base: LootResult, add: LootResult) => {
+      const newLoot = { ...base };
+      newLoot.gold += add.gold;
+      newLoot.exp += add.exp;
+      
+      // Merge Materials
+      Object.entries(add.materials).forEach(([mat, qty]) => {
+          newLoot.materials[mat] = (newLoot.materials[mat] || 0) + qty;
+      });
+      
+      // Merge Items
+      if (add.items && add.items.length > 0) {
+          newLoot.items = [...(newLoot.items || []), ...add.items];
+      }
+      
+      return newLoot;
+  };
+
+  const calculateEnemyLoot = (enemy: Enemy, zone: Zone): LootResult => {
+      // XP and Drop Penalty Logic
+      const levelDiff = playerLevel - enemy.level;
+      let multiplier = 1.0;
+      
+      if (levelDiff > 10) {
+          multiplier = 0; // No XP or drops
+      } else if (levelDiff > 5) {
+          multiplier = 0.5; // Half XP and drops
+      }
+
+      const loot: LootResult = {
+          gold: Math.floor(enemy.goldReward * multiplier),
+          exp: Math.floor(enemy.expReward * multiplier),
+          materials: {},
+          items: []
+      };
+
+      // Material Drops
+      enemy.drops.forEach(drop => {
+          const adjustedChance = drop.chance * zone.dropRateMultiplier * multiplier;
+          if (Math.random() < adjustedChance) {
+              const amount = Math.floor(Math.random() * (drop.max - drop.min + 1)) + drop.min;
+              if (amount > 0) {
+                  loot.materials[drop.material] = (loot.materials[drop.material] || 0) + amount;
+              }
+          }
+      });
+
+      // Equipment Drops
+      if (enemy.equipmentDrops) {
+          enemy.equipmentDrops.forEach(drop => {
+              if (Math.random() < drop.chance * multiplier) {
+                  const blueprint = EQUIPMENT_DATABASE[drop.equipmentId];
+                  if (blueprint) {
+                      // Create Item Instance
+                      const newItem: CraftedItem = {
+                          ...blueprint,
+                          uniqueId: Math.random().toString(36).substr(2, 9),
+                          createdAt: Date.now(),
+                          materialCost: 0 // Looted items have no material cost
+                      };
+                      loot.items.push(newItem);
+                  }
+              }
+          });
+      }
+
+      return loot;
+  };
+
+  const handleUseItem = (item: CraftedItem) => {
+      setShowInventory(false);
+      
+      let msg = `✨ 你使用了 ${item.name}。`;
+      
+      // Apply Effects
+      if (item.stats.hp) {
+          const heal = item.stats.hp;
+          setPlayerHp(prev => Math.min(prev + heal, stats.maxHp || 100));
+          msg += ` 恢复了 ${heal} HP。`;
+      }
+      if (item.stats.mp) {
+          const restore = item.stats.mp;
+          setPlayerMp(prev => Math.min(prev + restore, stats.maxMp || 50));
+          msg += ` 恢复了 ${restore} MP。`;
+      }
+      // Buffs (Consumables like Elixirs)
+      if (item.type === 'consumable') {
+          // Add temporary battle buffs from consumable stats
+          const buffs: Stats = {};
+          if (item.stats.attack) buffs.attack = item.stats.attack;
+          if (item.stats.defense) buffs.defense = item.stats.defense;
+          if (item.stats.magicPower) buffs.magicPower = item.stats.magicPower;
+          if (item.stats.omnivamp) buffs.omnivamp = item.stats.omnivamp;
+          
+          setBattleBuffs(prev => {
+              const newBuffs = { ...prev };
+              Object.entries(buffs).forEach(([k, v]) => {
+                  newBuffs[k as keyof Stats] = (newBuffs[k as keyof Stats] || 0) + (v as number);
+              });
+              return newBuffs;
+          });
+          
+          // Simple string builder for buffs
+          const buffStr = Object.entries(buffs).map(([k,v]) => `${STAT_TRANSLATIONS[k] || k}+${v}`).join(', ');
+          if(buffStr) msg += ` 获得了增益: ${buffStr}`;
+      }
+      
+      setCombatLog(prev => [...prev, msg]);
+      onConsumeItem(item); // Remove from inventory
+
+      // Consumes turn
+      processEnemyTurn();
+  };
+
+  const processEnemyTurn = () => {
+    if (!activeEnemy) return;
+    setTurnProcessing(true);
+
+    // Calculate delay based on player Attack Speed (Higher speed = less delay before player can act again)
+    // Base delay 600ms. Cap at 2.5 speed (240ms) to prevent instant turns spamming too hard visibly
+    const attackSpeed = Math.max(0.1, Math.min(2.5, stats.attackSpeed || 1));
+    const delay = Math.floor(600 / attackSpeed);
+
+    setTimeout(() => {
+        let eDmgRaw = 0;
+        let skillMsg = "";
+
+        // Defense Element comes from Chest armor
+        const playerDefElement: ElementType = equipped.chest?.element || 'none'; 
+        const enemyAtkElement = activeEnemy.element || 'none';
+
+        // Check for Skill Usage
+        let skillUsed = false;
+        if (activeEnemy.skills && activeEnemy.skills.length > 0) {
+            // Try to trigger skills
+            for (const skill of activeEnemy.skills) {
+                if (Math.random() < skill.triggerChance) {
+                    skillUsed = true;
+                    eDmgRaw = activeEnemy.attack * skill.damageMultiplier * (0.9 + Math.random() * 0.2);
+                    skillMsg = `⚠️ ${activeEnemy.name} 使用了 【${skill.name}】! ${skill.description}`;
+                    break; // Only one skill per turn
+                }
+            }
+        }
+
+        if (!skillUsed) {
+             eDmgRaw = activeEnemy.attack * (0.9 + Math.random() * 0.2);
+             skillMsg = `🛡️ ${activeEnemy.name} 攻击了你`;
+        }
+
+        // Elemental Calculation
+        const eleMod = getElementMultiplier(enemyAtkElement, playerDefElement);
+        eDmgRaw = eDmgRaw * eleMod;
+
+        let extraMsg = "";
+        if (eleMod > 1.0) extraMsg = " (效果拔群!)";
+        else if (eleMod < 1.0) extraMsg = " (收效甚微...)";
+
+        // Player Defense Calculation (Flat reduction)
+        const eDmg = Math.max(0, Math.floor(eDmgRaw - (stats.defense || 0)));
+
+        setPlayerHp(prev => {
+            const newHp = prev - eDmg;
+            setCombatLog(log => [...log, `${skillMsg}${extraMsg}，造成 ${eDmg} 点伤害。`]);
+            
+            if (newHp <= 0) {
+                 setTimeout(() => {
+                    setBattleBuffs({}); // Clear potion buffs immediately
+                    setIsFighting(false);
+                    setSelectedZone(null); // Return to town/zone selection
+                    onDefeat();
+                }, 1500);
+                return 0;
+            } else {
+                setTurnProcessing(false);
+                return newHp;
+            }
+        });
+        
+    }, delay);
+  };
+
+  const handleAttack = () => {
+    if (!activeEnemy || playerHp <= 0 || enemyHp <= 0 || turnProcessing) return;
+    setTurnProcessing(true);
+
+    const newLog = [...combatLog];
+    
+    // --- DAMAGE CALCULATION START ---
+    
+    // 1. Stats
+    const baseAtk = (stats.attack || 5) + (battleBuffs.attack || 0);
+    const magicPwr = (stats.magicPower || 5) + (battleBuffs.magicPower || 0);
+    const armorPen = stats.armorPen || 0;
+    const critRate = stats.critRate || 0;
+    const critDmgBonus = stats.critDamage || 0;
+    const omnivamp = (stats.omnivamp || 0) + (battleBuffs.omnivamp || 0);
+
+    // 2. Element & Variance
+    const playerAtkElement: ElementType = equipped.mainHand?.element || 'none';
+    const enemyDefElement = activeEnemy.element || 'none';
+    const eleMod = getElementMultiplier(playerAtkElement, enemyDefElement);
+    const variance = (0.9 + Math.random() * 0.2);
+
+    // 3. Physical Component
+    // Formula: (Attack - (EnemyDef - ArmorPen))
+    const enemyDef = activeEnemy.defense;
+    const effectiveDef = Math.max(0, enemyDef - armorPen);
+    const physDmgRaw = Math.max(1, baseAtk - effectiveDef);
+
+    // 4. Magic Component (Bonus damage from Magic Power)
+    // Formula: (MagicPower - EnemyMR)
+    // Assume basic attacks carry some magic weight if MagicPower is high? 
+    // Or just treat as on-hit. Let's add it as on-hit for now to make the stat useful.
+    const enemyMR = activeEnemy.magicResist || 0;
+    const effectiveMR = Math.max(0, enemyMR); // Magic Pen not implemented yet
+    const magicDmgRaw = Math.max(0, (magicPwr * 0.5) - effectiveMR); // 50% scaling on auto for balance
+
+    // 5. Total Base Damage
+    let totalDmg = (physDmgRaw + magicDmgRaw) * variance * eleMod;
+
+    // 6. Crit Calculation
+    let isCrit = false;
+    if (Math.random() < critRate) {
+        isCrit = true;
+        totalDmg = totalDmg * (2.0 + critDmgBonus); // Base 200% crit
+    }
+
+    const finalDmg = Math.floor(totalDmg);
+
+    // --- DAMAGE CALCULATION END ---
+
+    // Vamp Healing
+    if (omnivamp > 0) {
+        const healAmount = Math.floor(finalDmg * omnivamp);
+        if (healAmount > 0) {
+            setPlayerHp(prev => Math.min(stats.maxHp || 100, prev + healAmount));
+        }
+    }
+
+    let currentEnemyHp = enemyHp - finalDmg;
+    
+    let eleMsg = "";
+    if (eleMod > 1.0) eleMsg = " (效果拔群!)";
+    else if (eleMod < 1.0) eleMsg = " (收效甚微...)";
+    
+    let critMsg = isCrit ? " 💥暴击!" : "";
+    let vampMsg = (omnivamp > 0) ? ` (吸血)` : "";
+
+    newLog.push(`⚔️ 你攻击了 ${activeEnemy.name}${eleMsg}${critMsg}，造成 ${finalDmg} 点伤害${vampMsg}。`);
+    setCombatLog(newLog);
+
+    if (currentEnemyHp <= 0) {
+      // ENEMY DEFEATED
+      setEnemyHp(0);
+      
+      if (selectedZone) {
+        // Calculate Loot for this enemy
+        const singleLoot = calculateEnemyLoot(activeEnemy, selectedZone);
+        setAccumulatedLoot(prev => mergeLoot(prev || {gold:0, exp:0, materials:{}, items: []}, singleLoot));
+        
+        setCombatLog(prev => [...prev, `💀 击败了 ${activeEnemy.name}!`]);
+        
+        // CHECK NEXT WAVE
+        const nextIndex = currentEnemyIndex + 1;
+        if (nextIndex < enemyQueue.length) {
+            // Next Enemy
+            setTimeout(() => {
+                setCurrentEnemyIndex(nextIndex);
+                const nextEnemy = enemyQueue[nextIndex];
+                setEnemyHp(nextEnemy.hp);
+                setTurnProcessing(false);
+                setCombatLog(prev => [...prev, `⚠️ 下一个敌人出现了! (${nextIndex + 1}/${enemyQueue.length})`]);
+            }, 1000);
+        } else {
+            // ALL WAVES CLEARED - VICTORY
+            const finalLoot = mergeLoot(accumulatedLoot || {gold:0, exp:0, materials:{}, items: []}, singleLoot);
+            
+            const matLog = Object.entries(finalLoot.materials).map(([k,v]) => `${MATERIAL_NAMES[k]} x${v}`).join(', ');
+            const itemLog = finalLoot.items?.map(i => `[${QUALITY_NAMES[i.quality]}] ${i.name}`).join(', ');
+            
+            let victoryMsg = `🏆 区域清理完成！获得 ${finalLoot.gold}金币, ${finalLoot.exp}经验。`;
+            
+            setCombatLog(prev => [
+                ...prev, 
+                victoryMsg, 
+                ...(matLog ? [`📦 材料: ${matLog}`] : []),
+                ...(itemLog ? [`🎁 装备掉落: ${itemLog}`] : [])
+            ]);
+            
+            // Exploration Progress
+            if (selectedZone && !activeEnemy.isBoss) {
+                 const increase = 5; // +5% per clear
+                 onExploreUpdate(selectedZone.id, increase);
+                 setCombatLog(prev => [...prev, `🗺️ 探索度提升了 ${increase}%!`]);
+            }
+
+            setTurnProcessing(false);
+            setTimeout(() => {
+                setIsFighting(false);
+                setSelectedZone(null);
+                onVictory(finalLoot);
+            }, 3500); // Increased delay to read drops
+        }
+      }
+      return;
+    }
+
+    setEnemyHp(currentEnemyHp);
+    processEnemyTurn();
+  };
+
+  if (isFighting && activeEnemy && selectedZone) {
+    const consumables = inventory.filter(i => i.type === 'consumable');
+    const playerAtkElement: ElementType = equipped.mainHand?.element || 'none';
+    const playerDefElement: ElementType = equipped.chest?.element || 'none';
+    const enemyElement = activeEnemy.element || 'none';
+
+    return (
+      <div className="p-6 h-full flex flex-col items-center justify-center relative">
+        <div className={`w-full max-w-2xl bg-gray-800 rounded-2xl p-8 border shadow-2xl relative overflow-hidden flex flex-col h-[600px] transition-colors duration-500 ${activeEnemy.isBoss ? 'border-red-600/50 shadow-red-900/20' : 'border-gray-700'}`}>
+             <div className="absolute top-2 left-4 text-xs font-bold text-gray-500 uppercase tracking-widest flex items-center gap-2">
+                 <span>{selectedZone.icon}</span>
+                 {selectedZone.name}
+                 <span className="text-gray-600">|</span>
+                 {activeEnemy.isBoss && <span className="bg-red-600 text-white px-1.5 rounded text-[10px]">BOSS</span>}
+                 <span className={`${activeEnemy.isBoss ? 'text-red-400 font-bold' : 'text-gray-400'}`}>Lv.{activeEnemy.level} {activeEnemy.name}</span>
+                 {enemyElement !== 'none' && (
+                     <span className={`px-1.5 rounded-full text-[10px] ${ELEMENT_COLORS[enemyElement]}`}>
+                         {ELEMENT_ICONS[enemyElement]} {ELEMENT_NAMES[enemyElement]}
+                     </span>
+                 )}
+                 {enemyQueue.length > 1 && (
+                     <span className="ml-2 bg-gray-700 text-white px-2 py-0.5 rounded text-[10px]">
+                         波次 {currentEnemyIndex + 1}/{enemyQueue.length}
+                     </span>
+                 )}
+             </div>
+
+            {/* Health Bars */}
+            <div className="flex justify-between items-center mb-8 relative z-10 mt-4 shrink-0">
+                <div className="text-center w-1/3">
+                    <div className="text-4xl mb-2">🧙‍♂️</div>
+                    <div className="font-bold text-white mb-1 flex justify-center items-center gap-2">
+                        你 (Lv.{playerLevel})
+                        {playerDefElement !== 'none' && (
+                            <span title={`防御属性: ${ELEMENT_NAMES[playerDefElement]}`} className={`text-xs w-4 h-4 rounded-full flex items-center justify-center ${ELEMENT_COLORS[playerDefElement].split(' ')[1]}`}>
+                                {ELEMENT_ICONS[playerDefElement]}
+                            </span>
+                        )}
+                        {playerAtkElement !== 'none' && (
+                             <span title={`攻击属性: ${ELEMENT_NAMES[playerAtkElement]}`} className={`text-xs w-4 h-4 rounded-full flex items-center justify-center border border-white/30 ${ELEMENT_COLORS[playerAtkElement].split(' ')[1]}`}>
+                                ⚔️
+                             </span>
+                        )}
+                    </div>
+                    
+                    {/* HP Bar */}
+                    <div className="w-full bg-gray-900 h-3 rounded-full overflow-hidden mb-1 relative">
+                        <div className="bg-green-500 h-full transition-all duration-300" style={{ width: `${(playerHp / (stats.maxHp || 100)) * 100}%` }}></div>
+                        <div className="absolute inset-0 flex items-center justify-center text-[8px] text-white/80 font-mono">{playerHp}/{stats.maxHp}</div>
+                    </div>
+                    {/* MP Bar */}
+                    <div className="w-full bg-gray-900 h-2 rounded-full overflow-hidden relative mt-1">
+                        <div className="bg-blue-500 h-full transition-all duration-300" style={{ width: `${(playerMp / (stats.maxMp || 50)) * 100}%` }}></div>
+                         <div className="absolute inset-0 flex items-center justify-center text-[8px] text-white/80 font-mono scale-90">{Math.floor(playerMp)}/{stats.maxMp}</div>
+                    </div>
+                </div>
+
+                <div className="text-2xl font-bold text-red-500 animate-pulse">VS</div>
+
+                <div className="text-center w-1/3">
+                    <div className={`text-4xl mb-2 ${activeEnemy.isBoss ? 'scale-125' : ''}`}>{activeEnemy.isBoss ? '👹' : '👾'}</div>
+                    <div className={`font-bold mb-1 flex justify-center items-center gap-2 ${activeEnemy.isBoss ? 'text-red-500' : 'text-white'}`}>
+                        {activeEnemy.name}
+                        {enemyElement !== 'none' && (
+                            <span title={`属性: ${ELEMENT_NAMES[enemyElement]}`} className={`text-xs w-4 h-4 rounded-full flex items-center justify-center ${ELEMENT_COLORS[enemyElement].split(' ')[1]}`}>
+                                {ELEMENT_ICONS[enemyElement]}
+                            </span>
+                        )}
+                    </div>
+                    <div className="w-full bg-gray-900 h-3 rounded-full overflow-hidden relative">
+                         {activeEnemy.isBoss && <div className="absolute inset-0 bg-yellow-500/20 animate-pulse z-10"></div>}
+                        <div className="bg-red-500 h-full transition-all duration-300 relative z-0" style={{ width: `${(enemyHp / activeEnemy.maxHp) * 100}%` }}></div>
+                    </div>
+                    <div className="text-xs text-gray-400 mt-1">{enemyHp}/{activeEnemy.maxHp} HP</div>
+                </div>
+            </div>
+
+            {/* Battle Log */}
+            <div className="flex-1 bg-black/40 rounded-lg p-4 overflow-y-auto font-mono text-sm space-y-1 border border-gray-700/50 mb-4 flex flex-col-reverse relative">
+                {combatLog.slice().reverse().map((log, i) => (
+                    <div key={i} className={
+                        log.includes('胜利') ? 'text-green-400 font-bold border-t border-gray-700/50 pt-1' : 
+                        log.includes('失败') ? 'text-red-500 font-bold' : 
+                        log.includes('效果拔群') ? 'text-yellow-400 font-bold' :
+                        log.includes('收效甚微') ? 'text-gray-500 italic' :
+                        log.includes('暴击') ? 'text-orange-400 font-bold' :
+                        log.includes('⚠️') ? 'text-red-300 font-bold' :
+                        log.includes('⚔️') ? 'text-yellow-200' : 
+                        log.includes('✨') ? 'text-blue-300' : 'text-gray-300'
+                    }>
+                        {log}
+                    </div>
+                ))}
+            </div>
+
+            {/* Action Area */}
+            <div className="flex justify-center gap-4 shrink-0 relative z-20">
+                <button 
+                    onClick={handleAttack}
+                    disabled={turnProcessing}
+                    className={`
+                        w-40 py-3 rounded-xl font-bold text-lg uppercase tracking-widest shadow-lg transition-all transform
+                        ${turnProcessing 
+                            ? 'bg-gray-600 cursor-not-allowed scale-95 opacity-50' 
+                            : 'bg-red-600 hover:bg-red-500 text-white hover:scale-105 hover:shadow-red-900/50 active:scale-95'}
+                    `}
+                >
+                    {turnProcessing ? '...' : '⚔️ 攻击'}
+                </button>
+                <button 
+                    onClick={() => !turnProcessing && setShowInventory(true)}
+                    disabled={turnProcessing}
+                    className={`
+                        w-20 py-3 rounded-xl font-bold text-lg shadow-lg transition-all transform flex items-center justify-center
+                        ${turnProcessing 
+                            ? 'bg-gray-600 cursor-not-allowed scale-95 opacity-50' 
+                            : 'bg-blue-600 hover:bg-blue-500 text-white hover:scale-105 hover:shadow-blue-900/50 active:scale-95'}
+                    `}
+                >
+                    🎒
+                </button>
+            </div>
+            
+             <div className="text-center mt-2">
+                 <button 
+                    onClick={() => { setIsFighting(false); setSelectedZone(null); }}
+                    className="text-gray-500 hover:text-white text-xs underline"
+                >
+                    逃跑
+                </button>
+            </div>
+        </div>
+
+        {/* Inventory Overlay */}
+        {showInventory && (
+             <div className="absolute inset-0 bg-black/80 z-50 flex items-center justify-center p-6">
+                 <div className="bg-gray-800 border border-gray-600 rounded-xl w-full max-w-md max-h-[80%] flex flex-col shadow-2xl">
+                     <div className="p-4 border-b border-gray-700 flex justify-between items-center">
+                         <h3 className="font-bold text-white">使用物品</h3>
+                         <button onClick={() => setShowInventory(false)} className="text-gray-400 hover:text-white">✕</button>
+                     </div>
+                     <div className="p-4 overflow-y-auto flex-1 space-y-2">
+                         {consumables.length === 0 ? (
+                             <div className="text-gray-500 text-center py-8">背包里没有药剂。</div>
+                         ) : (
+                             consumables.map(item => (
+                                 <button 
+                                    key={item.uniqueId}
+                                    onClick={() => handleUseItem(item)}
+                                    className="w-full flex items-center justify-between p-3 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors border border-gray-600"
+                                 >
+                                     <div className="flex items-center gap-3">
+                                         <span className="text-2xl">{item.icon}</span>
+                                         <div className="text-left">
+                                             <div className="font-bold text-gray-200">{item.name}</div>
+                                             <div className="text-xs text-gray-400">
+                                                 {Object.entries(item.stats).map(([k,v]) => `${STAT_TRANSLATIONS[k] || k}: +${v}`).join(', ')}
+                                             </div>
+                                         </div>
+                                     </div>
+                                     <span className="text-xs bg-blue-900 text-blue-300 px-2 py-1 rounded">使用</span>
+                                 </button>
+                             ))
+                         )}
+                     </div>
+                 </div>
+             </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="p-6 h-full overflow-y-auto pb-20">
+      <div className="mb-8">
+        <h2 className="text-2xl font-bold text-white mb-2">选择冒险区域</h2>
+        <p className="text-gray-400">选择一个区域开始探索。等级越高，怪物越强，但掉落物也越珍贵。</p>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        {ZONES.map((zone) => {
+            const isLocked = playerLevel < zone.minLevel;
+            const boss = zone.bossId ? ENEMIES.find(e => e.id === zone.bossId) : null;
+            const progress = explorationProgress[zone.id] || 0;
+            
+            return (
+                <div 
+                    key={zone.id} 
+                    className={`
+                        relative border rounded-xl overflow-hidden transition-all group flex flex-col
+                        ${isLocked 
+                            ? 'bg-gray-800/50 border-gray-700 cursor-not-allowed opacity-70 grayscale' 
+                            : 'bg-gray-800 border-gray-700 hover:border-red-500/50 hover:shadow-lg'}
+                    `}
+                >
+                    {isLocked && (
+                        <div className="absolute inset-0 bg-black/60 z-10 flex items-center justify-center flex-col pointer-events-none">
+                            <span className="text-3xl mb-2">🔒</span>
+                            <span className="text-red-500 font-bold uppercase tracking-widest">需要等级 {zone.minLevel}</span>
+                        </div>
+                    )}
+                    
+                    <div 
+                        onClick={() => !isLocked && enterZone(zone)}
+                        className={`cursor-pointer ${!isLocked ? 'group-hover:opacity-90' : ''}`}
+                    >
+                        <div className="h-28 bg-gradient-to-br from-gray-700 to-gray-800 flex items-center justify-center text-6xl group-hover:scale-105 transition-transform duration-500 relative">
+                            {zone.icon}
+                            {!isLocked && (
+                                <div className="absolute bottom-0 left-0 right-0 h-1 bg-gray-900/50">
+                                    <div className="h-full bg-blue-500 transition-all" style={{ width: `${progress}%` }}></div>
+                                </div>
+                            )}
+                        </div>
+                        
+                        <div className="p-5 pb-0">
+                            <div className="flex justify-between items-start mb-2">
+                                <h3 className="font-bold text-xl text-white">{zone.name}</h3>
+                                <div className="flex flex-col items-end">
+                                    <div className="bg-gray-900 text-gray-400 text-xs px-2 py-1 rounded mb-1">Lv. {zone.minLevel}+</div>
+                                    <div className="text-xs text-blue-400 font-mono">{progress}% 探索</div>
+                                </div>
+                            </div>
+                            <p className="text-sm text-gray-400 mb-4">{zone.description}</p>
+                            
+                            <div className="flex flex-wrap gap-2 text-xs text-gray-500 mb-4 bg-gray-900/50 p-2 rounded">
+                            <span className="text-gray-400 uppercase font-bold tracking-wider mr-2">潜在威胁:</span>
+                            {zone.enemyIds.map(eid => {
+                                const enemy = ENEMIES.find(e => e.id === eid);
+                                return enemy ? (
+                                    <span key={eid} className="text-red-300 flex items-center gap-1">
+                                        {enemy.element && <span>{ELEMENT_ICONS[enemy.element]}</span>}
+                                        Lv.{enemy.level} {enemy.name}
+                                    </span>
+                                ) : null;
+                            })}
+                            </div>
+                            
+                            <div className="flex flex-wrap gap-2 text-xs text-gray-500 bg-gray-900/30 p-2 rounded">
+                            <span className="text-gray-400 uppercase font-bold tracking-wider mr-2">潜在掉落:</span>
+                            {zone.enemyIds.flatMap(eid => ENEMIES.find(e => e.id === eid)?.drops || []).slice(0, 3).map((drop, idx) => (
+                                <span key={idx} className="flex items-center gap-1">
+                                    <span>{MATERIAL_ICONS[drop.material]}</span>
+                                </span>
+                            ))}
+                            <span className="text-gray-600">...</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="p-5 pt-4 mt-auto space-y-2">
+                        {!isLocked && (
+                            <button 
+                                onClick={() => enterZone(zone)}
+                                className="w-full bg-gray-700 hover:bg-gray-600 border border-gray-600 hover:border-gray-500 text-white font-bold py-2 rounded-lg transition-all flex items-center justify-center gap-2"
+                            >
+                                <span>⚔️</span> 探索区域
+                            </button>
+                        )}
+                        
+                        {!isLocked && boss && (
+                            <button 
+                                onClick={() => enterZone(zone, boss.id)}
+                                className="w-full bg-red-900/20 hover:bg-red-600 border border-red-900/50 hover:border-red-500 text-red-100 font-bold py-2 rounded-lg transition-all flex items-center justify-center gap-2 relative overflow-hidden group/boss"
+                            >
+                                <span className="absolute inset-0 bg-red-500/10 group-hover/boss:bg-red-500/0 transition-all"></span>
+                                <span>👹</span> 
+                                <span className="flex flex-col items-start leading-none">
+                                    <span className="text-xs uppercase opacity-75">BOSS 战</span>
+                                    <span>{boss.name} <span className="text-xs opacity-75">(Lv.{boss.level})</span></span>
+                                </span>
+                            </button>
+                        )}
+                    </div>
+                </div>
+            )
+        })}
+      </div>
+    </div>
+  );
+}
+
+================================================================================
+FILE: components/CompendiumView.tsx
+================================================================================
+import React, { useState } from 'react';
+import { EQUIPMENT_DATABASE, QUALITY_COLORS, QUALITY_BG_COLORS, STAT_TRANSLATIONS, SLOT_NAMES, MATERIAL_ICONS, MATERIAL_NAMES, ELEMENT_COLORS, ELEMENT_ICONS, ELEMENT_NAMES } from '../constants';
+import { EquipmentType, MaterialType } from '../types';
+
+interface CompendiumViewProps {
+  discoveredItems: string[];
+}
+
+const CATEGORIES = [
+  { id: 'weapon', label: '武器', icon: '⚔️' },
+  { id: 'armor', label: '防具', icon: '🛡️' },
+  { id: 'accessory', label: '饰品', icon: '💍' },
+  { id: 'consumable', label: '药剂', icon: '🧪' }
+] as const;
+
+export function CompendiumView({ discoveredItems }: CompendiumViewProps) {
+  const [selectedType, setSelectedType] = useState<EquipmentType>('weapon');
+
+  const allItems = Object.values(EQUIPMENT_DATABASE);
+  const filteredItems = allItems.filter(item => item.type === selectedType);
+  
+  const totalDiscovered = discoveredItems.length;
+  const totalItems = allItems.length;
+  const progress = Math.floor((totalDiscovered / totalItems) * 100);
+
+  return (
+    <div className="p-4 md:p-6 h-full flex flex-col">
+       <div className="mb-6 flex items-center justify-between shrink-0">
+         <div>
+            <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2">
+                <span>📖</span> 装备图鉴
+            </h2>
+            <p className="text-gray-400 text-sm">记录所有已知的装备蓝图与属性。</p>
+         </div>
+         <div className="text-right">
+            <div className="text-2xl font-mono text-yellow-400 font-bold">{progress}%</div>
+            <div className="text-xs text-gray-500">收集进度 ({totalDiscovered}/{totalItems})</div>
+         </div>
+       </div>
+
+       {/* Tabs */}
+       <div className="grid grid-cols-4 gap-2 mb-6 bg-gray-800/50 p-1.5 rounded-xl border border-gray-700/50 shrink-0">
+        {CATEGORIES.map((cat) => (
+          <button
+            key={cat.id}
+            onClick={() => setSelectedType(cat.id)}
+            className={`
+              relative flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 py-2 rounded-lg font-bold text-xs md:text-sm transition-all duration-300
+              ${selectedType === cat.id
+                ? 'bg-purple-600 text-white shadow-lg shadow-purple-500/30'
+                : 'text-gray-400 hover:text-gray-100 hover:bg-gray-700/50'
+              }
+            `}
+          >
+            <span className="text-base md:text-lg">{cat.icon}</span>
+            <span>{cat.label}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 overflow-y-auto pb-20 no-scrollbar">
+         {filteredItems.map(item => {
+             const isDiscovered = discoveredItems.includes(item.id);
+             
+             return (
+                 <div key={item.id} className={`relative border rounded-xl p-4 transition-all flex flex-col gap-3 ${
+                     isDiscovered 
+                        ? `bg-gray-800 ${QUALITY_BG_COLORS[item.quality].replace('bg-', 'border-').split(' ')[1] || 'border-gray-600'}` 
+                        : 'bg-gray-800/50 border-gray-700 opacity-60'
+                 }`}>
+                     <div className="flex items-start gap-4">
+                         <div className={`w-16 h-16 rounded-xl flex items-center justify-center text-3xl bg-black/30 shrink-0 relative ${!isDiscovered && 'grayscale'}`}>
+                             {item.icon}
+                             {item.element && item.element !== 'none' && isDiscovered && (
+                                <div className={`absolute -top-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center shadow-md border border-gray-700 text-xs ${ELEMENT_COLORS[item.element].split(' ')[1]}`}>
+                                    {ELEMENT_ICONS[item.element]}
+                                </div>
+                            )}
+                         </div>
+                         <div className="flex-1 min-w-0">
+                             <div className="flex items-center justify-between">
+                                 <h3 className={`font-bold truncate ${isDiscovered ? QUALITY_COLORS[item.quality] : 'text-gray-400'}`}>
+                                     {item.name}
+                                 </h3>
+                                 {isDiscovered && <span className="text-[10px] bg-green-900 text-green-300 px-1.5 py-0.5 rounded border border-green-700 whitespace-nowrap ml-2">已收集</span>}
+                             </div>
+                             <div className="text-xs text-gray-500 mb-1 flex items-center gap-2">
+                                 {SLOT_NAMES[item.slot]}
+                                 {item.element && item.element !== 'none' && isDiscovered && (
+                                     <span className={`flex items-center gap-1 px-1.5 rounded-full text-[10px] ${ELEMENT_COLORS[item.element]}`}>
+                                         {ELEMENT_ICONS[item.element]} {ELEMENT_NAMES[item.element]}
+                                     </span>
+                                 )}
+                             </div>
+                             <p className="text-xs text-gray-400 line-clamp-2">{item.description}</p>
+                         </div>
+                     </div>
+
+                     {/* Stats Section */}
+                     <div className="bg-black/20 rounded p-2 text-xs grid grid-cols-2 gap-x-4 gap-y-1">
+                        {Object.entries(item.stats).map(([k, v]) => (
+                            <div key={k} className="flex justify-between text-gray-300">
+                                <span>{STAT_TRANSLATIONS[k] || k}</span>
+                                <span className="font-mono text-white">+{v}</span>
+                            </div>
+                        ))}
+                     </div>
+                     
+                     {/* Material Cost */}
+                     <div className="mt-auto pt-2 border-t border-gray-700/50">
+                         <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">所需材料</div>
+                         <div className="flex flex-wrap gap-2">
+                             {Object.entries(item.requires).map(([mat, amt]) => (
+                                 <div key={mat} className="flex items-center gap-1 text-xs text-gray-400 bg-gray-900/50 px-1.5 py-0.5 rounded">
+                                     <span>{MATERIAL_ICONS[mat]}</span>
+                                     <span>{MATERIAL_NAMES[mat]}</span>
+                                     <span className="font-mono text-gray-300">x{amt}</span>
+                                 </div>
+                             ))}
+                         </div>
+                     </div>
+                 </div>
+             )
+         })}
+      </div>
+    </div>
+  );
+}
